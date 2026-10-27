@@ -1,0 +1,191 @@
+name: st-bot-lb
+
+# One worker per shard. LB_SHARDS must equal the number of worker services.
+# Scaling to more users = raise LB_SHARDS, add worker-N, and keep the totals in
+# README.md's capacity table (API/heavy/DB caps are per process).
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-worker-env: &worker-env
+  BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN in loadbalancer/.env}
+  OWNER_ID: ${OWNER_ID:-8293845504}
+  MYSQL_URL: ${MYSQL_URL:?set MYSQL_URL in loadbalancer/.env}
+  LB_REDIS_URL: redis://redis:6379/0
+  LB_SHARDS: ${LB_SHARDS:-4}
+  LB_STREAM_PREFIX: lb:updates
+  LB_WORKER_CONCURRENCY: ${LB_WORKER_CONCURRENCY:-48}
+  LB_WORKER_DEDUPE_TTL: "86400"
+  LB_CLAIM_IDLE_MS: "120000"
+  LB_REQUIRE_MYSQL: "1"
+  LB_STARTUP_TIMEOUT: "180"
+  LB_SHUTDOWN_TIMEOUT: "30"
+  # Per-process caps. With 4 workers these total the bot's previous
+  # single-process budget; see README.md before changing one side only.
+  HEAVY_MAX: ${HEAVY_MAX:-40}
+  HEAVY_THREAD_POOL_SIZE: ${HEAVY_THREAD_POOL_SIZE:-40}
+  GATE_MAX: ${GATE_MAX:-20}
+  FAST_THREAD_POOL_SIZE: ${FAST_THREAD_POOL_SIZE:-32}
+  API_MAX_INFLIGHT: ${API_MAX_INFLIGHT:-16}
+  API_RETRY_LIMIT: ${API_RETRY_LIMIT:-3}
+  PROGRESS_EDITS_PER_SECOND: ${PROGRESS_EDITS_PER_SECOND:-5}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-8}
+  MSH_MAX_WORKERS: ${MSH_MAX_WORKERS:-8}
+  # Optional MTProto creds for /exp. TG_API_ID must stay numeric (main.py does
+  # int() at import), so the default is 0 rather than an empty string.
+  TG_API_ID: ${TG_API_ID:-0}
+  TG_API_HASH: ${TG_API_HASH:-}
+  TG_SESSION: ${TG_SESSION:-}
+
+x-worker: &worker
+  build:
+    context: ..
+    dockerfile: loadbalancer/Dockerfile
+  image: st-bot-lb:local
+  restart: unless-stopped
+  depends_on:
+    redis:
+      condition: service_healthy
+    # Seeds the shared /data volume and creates the MySQL tables exactly once,
+    # before any worker imports database.py.  Without it, four workers race the
+    # first-boot copy of settings.json/orders.json into the empty volume.
+    bootstrap:
+      condition: service_completed_successfully
+  volumes:
+    - botdata:/data
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"
+    interval: 15s
+    timeout: 5s
+    retries: 5
+    start_period: 120s
+  stop_grace_period: 45s
+  logging: *logging
+
+services:
+  bootstrap:
+    build:
+      context: ..
+      dockerfile: loadbalancer/Dockerfile
+    image: st-bot-lb:local
+    command:
+      - python
+      - -c
+      - "import sys, database; database.init_db(); print(database.describe_state()); sys.exit(1 if getattr(database, '_local_mode', False) else 0)"
+    restart: "no"
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN in loadbalancer/.env}
+      MYSQL_URL: ${MYSQL_URL:?set MYSQL_URL in loadbalancer/.env}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-8}
+    volumes:
+      - botdata:/data
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 1gb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging: *logging
+
+  ingress:
+    build:
+      context: ..
+      dockerfile: loadbalancer/Dockerfile
+    image: st-bot-lb:local
+    command: ["python", "-m", "loadbalancer.lb.ingress"]
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      LB_REDIS_URL: redis://redis:6379/0
+      LB_SHARDS: ${LB_SHARDS:-4}
+      LB_STREAM_PREFIX: lb:updates
+      LB_STREAM_MAXLEN: "200000"
+      LB_INGRESS_DEDUPE_TTL: "3600"
+      LB_WEBHOOK_PATH_SECRET: ${LB_WEBHOOK_PATH_SECRET:?set LB_WEBHOOK_PATH_SECRET in loadbalancer/.env}
+      LB_WEBHOOK_HEADER_SECRET: ${LB_WEBHOOK_HEADER_SECRET:-}
+    expose:
+      - "8080"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      ingress:
+        condition: service_healthy
+    environment:
+      LB_DOMAIN: ${LB_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    logging: *logging
+
+  worker-0:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      LB_SHARD_INDEX: "0"
+
+  worker-1:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      LB_SHARD_INDEX: "1"
+
+  worker-2:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      LB_SHARD_INDEX: "2"
+
+  worker-3:
+    <<: *worker
+    environment:
+      <<: *worker-env
+      LB_SHARD_INDEX: "3"
+
+volumes:
+  botdata:
+  redisdata:
+  caddydata:
+  caddyconfig:

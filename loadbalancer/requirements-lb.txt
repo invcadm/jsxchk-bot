@@ -1,0 +1,3 @@
+# The bot image already installs aiohttp (pinned by the root requirements).
+# The load balancer itself only needs the async Redis client.
+redis>=5.0,<9

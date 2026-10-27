@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.bak*
+proxies.json
+local_db.json
+
+# Large data files — full 599 MB dump not deployed (sampled subset ships instead)
+DUMP ULP 20.04.2026 Base34 6_EMAILS.txt

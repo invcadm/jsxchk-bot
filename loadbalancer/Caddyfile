@@ -1,0 +1,23 @@
+# Caddy terminates TLS (including automatic Let's Encrypt certificates) and
+# forwards every webhook POST to the ingress. The ingress is the actual load
+# balancer: it hashes the Telegram user id onto a Redis shard.
+{$LB_DOMAIN} {
+	encode zstd gzip
+
+	# Only the webhook is public. Proxying the whole host also exposed
+	# /metrics and /readyz to the internet; scrape those on the Docker network.
+	handle /tg/* {
+		reverse_proxy ingress:8080 {
+			health_uri /healthz
+			health_interval 10s
+			health_timeout 3s
+		}
+	}
+
+	handle {
+		respond 404
+	}
+
+	# Do not enable access logging here: the request path contains the
+	# webhook secret. Ingress/worker logs carry the useful signals.
+}

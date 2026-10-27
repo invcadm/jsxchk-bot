@@ -1,0 +1,23 @@
+# Keep the bot image to runtime files only: main.py, database.py and the state
+# files are the whole program.
+
+__pycache__/
+*.pyc
+.pytest_cache/
+pytest-cache-files-*/
+
+# Reference / non-runtime trees
+docs/
+*.har
+
+# Backups, recon captures and local state must never ship
+*.bak*
+*.js
+*.html
+proxy.txt
+local_db.json
+
+# Load-balancer build context: never ship secrets or host bytecode
+loadbalancer/.env
+loadbalancer/**/__pycache__
+

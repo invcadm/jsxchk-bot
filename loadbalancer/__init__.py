@@ -1,0 +1,6 @@
+"""Horizontal scaling layer for the Shopify bot.
+
+Telegram allows exactly one consumer per bot token.  This package replaces the
+single long-polling process with a webhook ingress, per-user sticky shards in
+Redis and a set of aiogram workers that call the existing Dispatcher directly.
+"""
