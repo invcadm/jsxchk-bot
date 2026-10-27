@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 MYSQL_HOST = os.getenv("MYSQL_HOST", "mysql-sh36")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306") or 3306)
 MYSQL_USER = os.getenv("MYSQL_USER", "bot")
-MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "Adamxkamal$$")
+MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")  # credential: set via env, no default in source
 MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "railway")
 # Legacy single-DSN config. When set it wins over the discrete MYSQL_* vars so
 # an old deploy keeps working unchanged.

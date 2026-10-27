@@ -194,8 +194,9 @@ Deploy is plain Docker: `Dockerfile` = `python:3.11-slim`, installs `requirement
   wrapped call) raises instead of degrading. Run the bot where MySQL is reachable (on Render, host it
   in the same project as the DB). `redeem_key` re-raises connection errors (`_mysql_unavailable`)
   rather than masking them as an invalid key.
-- Hardcoded secrets/data in-tree: `main.py` (bot token, group/channel ids, feedback + stealer chat),
-  `database.py` (MySQL password), `settings.json` (USDT wallet), `proxy.txt` (live proxy list),
+- Credentials live in env only: `BOT_TOKEN` (`main.py`, placeholder default `0:BOT_TOKEN_NOT_SET`)
+  and `MYSQL_PASSWORD` (`database.py`, empty default). Still hardcoded in-tree (not credentials, but
+  sensitive): group/channel ids, feedback + stealer chat ids (`main.py`), `settings.json` (USDT wallet),
   `orders.json`. `.gitignore` covers only `__pycache__`, `*.pyc`, `*.bak*`, `proxies.json`,
   `local_db.json` and the 599 MB ULP dump — don't add the others to a commit.
 - `.dockerignore` deliberately drops `docs/`, `*.har`, backups, recon captures (`*.js`, `*.html`),
@@ -224,7 +225,7 @@ Deploy is plain Docker: `Dockerfile` = `python:3.11-slim`, installs `requirement
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BOT_TOKEN` | hardcoded | Telegram bot token |
+| `BOT_TOKEN` | env-required | Telegram bot token (placeholder default won't work) |
 | `OWNER_ID` | `8293845504` | primary owner; bypasses plan/join/gate checks |
 | `MYSQL_URL` | Railway URL in `database.py` | MySQL DSN |
 | `THREAD_POOL_SIZE` | `200` | legacy total used to derive the fast pool (`THREAD_POOL_SIZE - HEAVY_MAX`, min 16) |

@@ -45,7 +45,9 @@ import concurrent.futures
 import functools
 
 # ── Config ────────────────────────────────────────────────────────────────────
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8680019105:AAEunHjSrbNFc8ch0fehs6aoCRnceK-OoMg")
+# Credential: set BOT_TOKEN in the environment. The default is a non-working
+# placeholder (shape-valid only so the module imports with no token set).
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "0:BOT_TOKEN_NOT_SET")
 OWNER_ID = int(os.environ.get("OWNER_ID", "8293845504"))
 # Extra owners share every owner-only power; OWNER_ID stays the primary account
 # that receives the shop/feedback notifications.
@@ -5603,7 +5605,9 @@ class ResilientBot(Bot):
                         or getattr(exc, "retry_after", None) or 1.0)
                 await asyncio.sleep(min(float(wait), 60.0) + random.uniform(0.0, 0.5))
 
-bot = ResilientBot(token=BOT_TOKEN, connections_limit=500)
+# validate_token=False so the module still imports with BOT_TOKEN unset (the LB
+# imports main; a missing token then fails at the first API call, not at import).
+bot = ResilientBot(token=BOT_TOKEN, connections_limit=500, validate_token=False)
 storage = MemoryStorage()
 dp = Dispatcher(bot, storage=storage)
 
