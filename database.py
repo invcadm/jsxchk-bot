@@ -21,6 +21,30 @@ from pymysql.cursors import DictCursor
 
 logger = logging.getLogger(__name__)
 
+
+def _load_dotenv() -> None:
+    """Populate os.environ from a repo-root .env before any config is read.
+
+    Lives here because database.py is the first module every entry path imports
+    (main and the loadbalancer both import it), so this runs before any
+    os.getenv below or in main. A real environment variable always wins
+    (setdefault), so Render's dashboard vars override the file.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+    except FileNotFoundError:
+        pass
+
+
+_load_dotenv()
+
 MYSQL_HOST = os.getenv("MYSQL_HOST", "mysql-sh36")
 MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306") or 3306)
 MYSQL_USER = os.getenv("MYSQL_USER", "bot")
