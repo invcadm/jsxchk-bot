@@ -669,7 +669,7 @@ async def _gate_allowed(message: types.Message, gate: str) -> bool:
     await message.reply(
         f"{ui_head('𝗚𝗔𝗧𝗘 𝗟𝗢𝗖𝗞𝗘𝗗', E_CAPTCHA)}\n\n"
         f"{ui_note('This gate requires a higher plan than')} <b>{plan_name}</b>\n"
-        f"{ui_note('Upgrade from @nullpie')}",
+        f"{ui_note('Upgrade from @KamalXD_Bot')}",
         parse_mode="HTML",
     )
     return False
@@ -2556,7 +2556,7 @@ async def msh_handler(message: types.Message):
                 + "\n" + "\n".join(lines)
             )
             bio = io.BytesIO(body.encode("utf-8", errors="ignore"))
-            bio.name = f"@nullPieBot_{fname}.txt"
+            bio.name = f"@KamalXD_Bot_{fname}.txt"
             caption = (
                 f"{ui_head(title, icon)}\n\n"
                 f"<b>{_sb(count_label)}</b> : <code>{len(lines)}</code>"
@@ -5141,7 +5141,7 @@ async def _send_file_result(
     caption_html: str,
     prefix: str = "result",
 ):
-    fname = f"@nullPieBot_{prefix}.txt"
+    fname = f"@KamalXD_Bot_{prefix}.txt"
     path = os.path.join(tempfile.gettempdir(), fname)
     try:
         with open(path, "w", encoding="utf-8") as f:
@@ -5265,7 +5265,7 @@ async def split_handler(message: types.Message):
                 ],
                 footer_label="𝗦𝗽𝗹𝗶𝘁 𝗯𝘆",
             )
-            fname = f"@nullPieBot_part{idx}.txt"
+            fname = f"@KamalXD_Bot_part{idx}.txt"
             path = os.path.join(tempfile.gettempdir(), fname)
             try:
                 with open(path, "w", encoding="utf-8") as f:
