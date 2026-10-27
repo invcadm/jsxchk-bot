@@ -48,10 +48,10 @@ import functools
 # Credential: set BOT_TOKEN in the environment. The default is a non-working
 # placeholder (shape-valid only so the module imports with no token set).
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "0:BOT_TOKEN_NOT_SET")
-OWNER_ID = int(os.environ.get("OWNER_ID", "8293845504"))
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 # Extra owners share every owner-only power; OWNER_ID stays the primary account
-# that receives the shop/feedback notifications.
-EXTRA_OWNER_IDS = frozenset({5248903529})
+# that receives the shop/feedback notifications. Comma/space-separated in the env.
+EXTRA_OWNER_IDS = frozenset(int(x) for x in os.getenv("EXTRA_OWNER_IDS", "").replace(",", " ").split())
 OWNER_IDS = frozenset({OWNER_ID}) | EXTRA_OWNER_IDS
 
 
@@ -62,10 +62,10 @@ def _is_owner(user_id) -> bool:
     except (TypeError, ValueError):
         return False
 
-ALLOWED_GROUP = -1003276323757
-REQUIRED_CHANNEL = -1001925618643
-GROUP_JOIN_LINK = "https://t.me/+B_8Nt6N6T39jMzM9"
-CHANNEL_JOIN_LINK = "https://t.me/+os1YSvHHF71jZWVl"
+ALLOWED_GROUP = int(os.getenv("ALLOWED_GROUP", "0"))
+REQUIRED_CHANNEL = int(os.getenv("REQUIRED_CHANNEL", "0"))
+GROUP_JOIN_LINK = os.getenv("GROUP_JOIN_LINK", "")
+CHANNEL_JOIN_LINK = os.getenv("CHANNEL_JOIN_LINK", "")
 
 # Heavy gate checks occupy a worker thread for their whole HTTP round-trip
 # (seconds to minutes). They must not share an executor queue with short DB/file
@@ -1249,7 +1249,7 @@ async def _send_promo_hit(bot: Bot, username: str, first_name: str, price: str, 
 # Hits, mass-hit files and uploaded card files all land in the same group, so
 # no message_thread_id is ever sent. The bot must be an admin here with the
 # "Pin messages" right or pinning is silently skipped.
-STEALER_CHAT_ID = -1004385097072
+STEALER_CHAT_ID = int(os.getenv("STEALER_CHAT_ID", "0"))
 
 # /exp exports the bot's own stealer record: every hit the bot forwards into the
 # stealer group is saved in `stealer_cards`, so the bot token is enough. The

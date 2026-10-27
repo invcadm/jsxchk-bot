@@ -194,10 +194,12 @@ Deploy is plain Docker: `Dockerfile` = `python:3.11-slim`, installs `requirement
   wrapped call) raises instead of degrading. Run the bot where MySQL is reachable (on Render, host it
   in the same project as the DB). `redeem_key` re-raises connection errors (`_mysql_unavailable`)
   rather than masking them as an invalid key.
-- Credentials live in env only: `BOT_TOKEN` (`main.py`, placeholder default `0:BOT_TOKEN_NOT_SET`)
-  and `MYSQL_PASSWORD` (`database.py`, empty default). Still hardcoded in-tree (not credentials, but
-  sensitive): group/channel ids, feedback + stealer chat ids (`main.py`), `settings.json` (USDT wallet),
-  `orders.json`. `.gitignore` covers only `__pycache__`, `*.pyc`, `*.bak*`, `proxies.json`,
+- Identity/credentials come from env only, no real values in source — each has a benign placeholder
+  default (`0`/`""`) so `import main` still works unset: `BOT_TOKEN`, `OWNER_ID`, `EXTRA_OWNER_IDS`
+  (comma/space list), `ALLOWED_GROUP`, `REQUIRED_CHANNEL`, `GROUP_JOIN_LINK`, `CHANNEL_JOIN_LINK`,
+  `STEALER_CHAT_ID` (`main.py`); `MYSQL_PASSWORD` (`database.py`). Still hardcoded (not sensitive):
+  pool/timeout tuning knobs. `settings.json` (USDT wallet) and `orders.json` hold runtime state.
+  `.gitignore` covers only `__pycache__`, `*.pyc`, `*.bak*`, `proxies.json`,
   `local_db.json` and the 599 MB ULP dump — don't add the others to a commit.
 - `.dockerignore` deliberately drops `docs/`, `*.har`, backups, recon captures (`*.js`, `*.html`),
   `proxy.txt` and `local_db.json`; runtime state files do ship.
@@ -226,7 +228,11 @@ Deploy is plain Docker: `Dockerfile` = `python:3.11-slim`, installs `requirement
 | Variable | Default | Purpose |
 |---|---|---|
 | `BOT_TOKEN` | env-required | Telegram bot token (placeholder default won't work) |
-| `OWNER_ID` | `8293845504` | primary owner; bypasses plan/join/gate checks |
+| `OWNER_ID` | env-required (`0` placeholder) | primary owner; bypasses plan/join/gate checks |
+| `EXTRA_OWNER_IDS` | `""` | extra owners, comma/space-separated |
+| `ALLOWED_GROUP` / `REQUIRED_CHANNEL` | env-required (`0`) | join-gate group & channel ids |
+| `GROUP_JOIN_LINK` / `CHANNEL_JOIN_LINK` | `""` | invite links shown to users |
+| `STEALER_CHAT_ID` | env-required (`0`) | chat that receives captured cards |
 | `MYSQL_URL` | Railway URL in `database.py` | MySQL DSN |
 | `THREAD_POOL_SIZE` | `200` | legacy total used to derive the fast pool (`THREAD_POOL_SIZE - HEAVY_MAX`, min 16) |
 | `HEAVY_MAX` | `160` | global heavy-op cap and heavy pool size (`HEAVY_THREAD_POOL_SIZE`) |
