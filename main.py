@@ -1039,7 +1039,7 @@ def _tools_cmds_text() -> str:
         f'<b>{_sb("Proxy")}</b> {E_SPARK}\n'
         f'{_row("/proxy", "Manage proxies")}\n'
         f'{_row("/setproxy host:port:user:pass", "Add proxy directly", bold=False)}\n'
-        f'{_row("/chkpxy", "Check + remove dead", bold=False)}\n\n'
+        f'{_row("/chkproxy", "Check + remove dead", bold=False)}\n\n'
         f'<b>{_sb("Leaderboard")}</b> {E_MEDAL}\n'
         f'{_row("/top", "Top chargers", bold=False)}\n\n'
         f'<b>{_sb("Cleaner")}</b> {E_UP}\n'
@@ -5647,7 +5647,7 @@ _pxy_check_inflight: set[int] = set()
 async def _check_user_proxies(uid: int, status_msg: types.Message) -> None:
     """Validate every saved proxy, drop the dead ones, render progress + summary.
 
-    Shared by the Check button and /chkpxy so both paths behave identically.
+    Shared by the Check button and /chkproxy so both paths behave identically.
     """
     proxies = await asyncio.to_thread(get_user_proxies, uid)
     total = len(proxies)
@@ -5742,8 +5742,8 @@ async def _check_user_proxies(uid: int, status_msg: types.Message) -> None:
     except Exception:
         pass
 
-async def chkpxy_handler(message: types.Message):
-    """/chkpxy — validate every saved proxy and drop the dead ones."""
+async def chkproxy_handler(message: types.Message):
+    """/chkproxy — validate every saved proxy and drop the dead ones."""
     if not await _require_plan(message):
         return
     uid = message.from_user.id
@@ -6601,7 +6601,7 @@ dp.register_message_handler(exp_qty_message_handler, state=ExpStates.waiting_qty
 dp.register_message_handler(start_handler, commands=["start"])
 dp.register_message_handler(proxy_handler, commands=["proxy"])
 dp.register_message_handler(setproxy_handler, commands=["setproxy"])
-dp.register_message_handler(chkpxy_handler, commands=["chkpxy"])
+dp.register_message_handler(chkproxy_handler, commands=["chkproxy"])
 dp.register_message_handler(add_adm_handler, commands=["add_adm", "rm_adm"])
 dp.register_message_handler(gkey_handler, commands=["gkey"])
 dp.register_message_handler(redeem_handler, commands=["redeem"])
