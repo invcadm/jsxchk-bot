@@ -5499,18 +5499,23 @@ async def _db_export_job() -> str | None:
         except Exception:
             pass
 
+    old_id = await asyncio.to_thread(db_get_setting, _DB_EXPORT_PIN_KEY, None)
+    # Un-pin everything (best effort) so stale ids can never leave a rotten
+    # backup pinned, then delete the previous backup document itself.
+    try:
+        await bot.unpin_all_chat_messages(_DB_EXPORT_GROUP_ID)
+    except Exception as e:
+        logger.warning("DB backup unpin-all failed: %s", e)
+    if old_id and str(old_id).isdigit():
+        try:
+            await bot.delete_message(_DB_EXPORT_GROUP_ID, int(old_id))
+        except Exception:
+            pass
+
     try:
         await sent.pin(disable_notification=False)
     except Exception as e:
         logger.warning("DB backup pin failed: %s", e)
-
-    old_id = await asyncio.to_thread(db_get_setting, _DB_EXPORT_PIN_KEY, None)
-    if old_id and str(old_id).isdigit():
-        try:
-            await bot.delete_message(
-                _DB_EXPORT_GROUP_ID, int(old_id))
-        except Exception:
-            pass
     await asyncio.to_thread(
         db_set_setting, _DB_EXPORT_PIN_KEY, str(sent.message_id))
 
