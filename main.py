@@ -1037,7 +1037,9 @@ def _tools_cmds_text() -> str:
     return (
         f'{ui_head("𝗧𝗼𝗼𝗹𝘀", E_TOOLS)}\n\n'
         f'<b>{_sb("Proxy")}</b> {E_SPARK}\n'
-        f'{_row("/proxy", "Manage proxies")}\n\n'
+        f'{_row("/proxy", "Manage proxies")}\n'
+        f'{_row("/setproxy host:port:user:pass", "Add proxy directly", bold=False)}\n'
+        f'{_row("/chkpxy", "Check + remove dead", bold=False)}\n\n'
         f'<b>{_sb("Leaderboard")}</b> {E_MEDAL}\n'
         f'{_row("/top", "Top chargers", bold=False)}\n\n'
         f'<b>{_sb("Cleaner")}</b> {E_UP}\n'
@@ -5601,6 +5603,23 @@ async def proxy_handler(message: types.Message):
         reply_markup=proxy_buttons,
     )
 
+async def setproxy_handler(message: types.Message):
+    """/setproxy host:port[:user:pass] — one-shot add, no menu round-trip."""
+    if not await _require_plan(message):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.reply(
+            f'{ui_head("𝗦𝗘𝗧 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
+            f'{ui_cmd("/setproxy host:port", "no auth")}\n'
+            f'{ui_cmd("/setproxy host:port:user:pass", "with auth")}\n\n'
+            f'{ui_note("One per line to add several at once")}',
+            parse_mode="HTML",
+            reply_markup=proxy_buttons,
+        )
+        return
+    await _add_proxies_bulk(message, parts[1])
+
 async def callback_pxy_add(call: types.CallbackQuery, state: FSMContext):
     await call.answer()
     await ProxyStates.waiting_add.set()
@@ -5625,83 +5644,85 @@ def _parse_proxy_lines(text: str) -> list[str]:
 
 _pxy_check_inflight: set[int] = set()
 
-async def callback_pxy_check(call: types.CallbackQuery):
-    uid = call.from_user.id
-    if uid in _pxy_check_inflight:
-        await call.answer("A check is already running", show_alert=False)
-        return
+async def _check_user_proxies(uid: int, status_msg: types.Message) -> None:
+    """Validate every saved proxy, drop the dead ones, render progress + summary.
+
+    Shared by the Check button and /chkpxy so both paths behave identically.
+    """
     proxies = await asyncio.to_thread(get_user_proxies, uid)
+    total = len(proxies)
     if not proxies:
-        await call.answer("No proxies to check", show_alert=True)
+        try:
+            await status_msg.edit_text(
+                f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
+                f'{ui_note("No proxies to check")}\n\n'
+                f'{ui_cmd("/setproxy host:port:user:pass", "add one")}',
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
         return
 
-    _pxy_check_inflight.add(uid)
-    try:
-        await call.answer()
-        total = len(proxies)
+    async def _render(done: int, alive: int, dead: int, force: bool = False) -> None:
+        if not force and not _claim_progress_edit_slot():
+            return
+        try:
+            await status_msg.edit_text(
+                f'{ui_head("𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚 𝗣𝗥𝗢𝗫𝗜𝗘𝗦", E_LOADING)}\n\n'
+                f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+                f'{ui_kv("𝗗𝗼𝗻𝗲", done)}\n'
+                f'{ui_kv("𝗔𝗹𝗶𝘃𝗲", alive)}\n'
+                f'{ui_kv("𝗗𝗲𝗮𝗱", dead)}',
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
 
-        async def _render(done: int, alive: int, dead: int, force: bool = False) -> None:
-            if not force and not _claim_progress_edit_slot():
-                return
-            try:
-                await call.message.edit_text(
-                    f'{ui_head("𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚 𝗣𝗥𝗢𝗫𝗜𝗘𝗦", E_LOADING)}\n\n'
-                    f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
-                    f'{ui_kv("𝗗𝗼𝗻𝗲", done)}\n'
-                    f'{ui_kv("𝗔𝗹𝗶𝘃𝗲", alive)}\n'
-                    f'{ui_kv("𝗗𝗲𝗮𝗱", dead)}',
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+    await _render(0, 0, 0, force=True)
 
-        await _render(0, 0, 0, force=True)
+    # Shared keep-alive session, 8s cap per probe. 60 at a time keeps a
+    # 300-proxy list under ~40s worst case and still finishes a normal
+    # user's list in a couple of seconds.
+    sem = asyncio.Semaphore(60)
+    state = {"done": 0, "alive": 0, "dead": 0}
+    lock = asyncio.Lock()
 
-        # Shared keep-alive session, 8s cap per probe. 60 at a time keeps a
-        # 300-proxy list under ~40s worst case and still finishes a normal
-        # user's list in a couple of seconds.
-        sem = asyncio.Semaphore(60)
-        state = {"done": 0, "alive": 0, "dead": 0}
-        lock = asyncio.Lock()
-
-        async def _check(p):
-            async with sem:
-                r = await validate_proxy(p)
-            async with lock:
-                state["done"] += 1
-                if isinstance(r, Exception) or r.get("status") != "Alive":
-                    state["dead"] += 1
-                else:
-                    state["alive"] += 1
-            return r
-
-        tasks = [asyncio.create_task(_check(p)) for p in proxies]
-        while any(not t.done() for t in tasks):
-            await asyncio.sleep(2.5)
-            async with lock:
-                snapshot = (state["done"], state["alive"], state["dead"])
-            await _render(*snapshot)
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        alive: list[str] = []
-        dead: list[str] = []
-        for p, r in zip(proxies, results):
-            if isinstance(r, Exception) or not isinstance(r, dict) or r.get("status") != "Alive":
-                dead.append(p)
+    async def _check(p):
+        async with sem:
+            r = await validate_proxy(p)
+        async with lock:
+            state["done"] += 1
+            if isinstance(r, Exception) or r.get("status") != "Alive":
+                state["dead"] += 1
             else:
-                alive.append(p)
+                state["alive"] += 1
+        return r
 
-        if dead:
-            def _drop_dead() -> None:
-                for p in dead:
-                    try:
-                        remove_user_proxy(uid, p)
-                    except Exception:
-                        pass
+    tasks = [asyncio.create_task(_check(p)) for p in proxies]
+    while any(not t.done() for t in tasks):
+        await asyncio.sleep(2.5)
+        async with lock:
+            snapshot = (state["done"], state["alive"], state["dead"])
+        await _render(*snapshot)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            await asyncio.to_thread(_drop_dead)
-    finally:
-        _pxy_check_inflight.discard(uid)
+    alive: list[str] = []
+    dead: list[str] = []
+    for p, r in zip(proxies, results):
+        if isinstance(r, Exception) or not isinstance(r, dict) or r.get("status") != "Alive":
+            dead.append(p)
+        else:
+            alive.append(p)
+
+    if dead:
+        def _drop_dead() -> None:
+            for p in dead:
+                try:
+                    remove_user_proxy(uid, p)
+                except Exception:
+                    pass
+
+        await asyncio.to_thread(_drop_dead)
 
     text = (
         f'{ui_head("𝗣𝗥𝗢𝗫𝗬 𝗖𝗛𝗘𝗖𝗞", E_OK)}\n\n'
@@ -5717,9 +5738,59 @@ async def callback_pxy_check(call: types.CallbackQuery):
             more_label = f"+{len(dead) - 10} more"
             text += f"\n{ui_note(more_label)}"
     try:
-        await call.message.edit_text(text, parse_mode="HTML", reply_markup=proxy_buttons)
+        await status_msg.edit_text(text, parse_mode="HTML", reply_markup=proxy_buttons)
     except Exception:
         pass
+
+async def chkpxy_handler(message: types.Message):
+    """/chkpxy — validate every saved proxy and drop the dead ones."""
+    if not await _require_plan(message):
+        return
+    uid = message.from_user.id
+    if uid in _pxy_check_inflight:
+        await message.reply(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗣𝗥𝗢𝗫𝗬", E_WARN)}\n\n'
+            f'{ui_note("A check is already running")}',
+            parse_mode="HTML",
+        )
+        return
+    proxies = await asyncio.to_thread(get_user_proxies, uid)
+    if not proxies:
+        await message.reply(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞 𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
+            f'{ui_note("No proxies to check")}\n\n'
+            f'{ui_cmd("/setproxy host:port:user:pass", "add one")}',
+            parse_mode="HTML",
+        )
+        return
+
+    _pxy_check_inflight.add(uid)
+    try:
+        status_msg = await message.reply(
+            f'{ui_head("𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚 𝗣𝗥𝗢𝗫𝗜𝗘𝗦", E_LOADING)}\n\n'
+            f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", len(proxies))}',
+            parse_mode="HTML",
+        )
+        await _check_user_proxies(uid, status_msg)
+    finally:
+        _pxy_check_inflight.discard(uid)
+
+async def callback_pxy_check(call: types.CallbackQuery):
+    uid = call.from_user.id
+    if uid in _pxy_check_inflight:
+        await call.answer("A check is already running", show_alert=False)
+        return
+    proxies = await asyncio.to_thread(get_user_proxies, uid)
+    if not proxies:
+        await call.answer("No proxies to check", show_alert=True)
+        return
+
+    _pxy_check_inflight.add(uid)
+    try:
+        await call.answer()
+        await _check_user_proxies(uid, call.message)
+    finally:
+        _pxy_check_inflight.discard(uid)
 
 async def _add_proxies_bulk(message: types.Message, raw_text: str):
     uid = message.from_user.id
@@ -6529,6 +6600,8 @@ dp.register_message_handler(exp_qty_message_handler, state=ExpStates.waiting_qty
 
 dp.register_message_handler(start_handler, commands=["start"])
 dp.register_message_handler(proxy_handler, commands=["proxy"])
+dp.register_message_handler(setproxy_handler, commands=["setproxy"])
+dp.register_message_handler(chkpxy_handler, commands=["chkpxy"])
 dp.register_message_handler(add_adm_handler, commands=["add_adm", "rm_adm"])
 dp.register_message_handler(gkey_handler, commands=["gkey"])
 dp.register_message_handler(redeem_handler, commands=["redeem"])
