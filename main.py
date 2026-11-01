@@ -978,10 +978,6 @@ class PlanEditStates(StatesGroup):
     waiting_field_value = State()
     waiting_add_line = State()
 
-class ProxyStates(StatesGroup):
-    waiting_add = State()
-    waiting_remove = State()
-
 class ExpStates(StatesGroup):
     waiting_qty = State()
 
@@ -1038,8 +1034,10 @@ def _tools_cmds_text() -> str:
         f'{ui_head("𝗧𝗼𝗼𝗹𝘀", E_TOOLS)}\n\n'
         f'<b>{_sb("Proxy")}</b> {E_SPARK}\n'
         f'{_row("/proxy", "Manage proxies")}\n'
-        f'{_row("/setproxy host:port:user:pass", "Add proxy directly", bold=False)}\n'
-        f'{_row("/chkproxy", "Check + remove dead", bold=False)}\n\n'
+        f'{_row("/setproxy host:port:user:pass", "Add proxy", bold=False)}\n'
+        f'{_row("/chkproxy", "Check + remove dead", bold=False)}\n'
+        f'{_row("/rmproxy host:port", "Remove proxy", bold=False)}\n'
+        f'{_row("/rmproxy all", "Remove all", bold=False)}\n\n'
         f'<b>{_sb("Leaderboard")}</b> {E_MEDAL}\n'
         f'{_row("/top", "Top chargers", bold=False)}\n\n'
         f'<b>{_sb("Cleaner")}</b> {E_UP}\n'
@@ -5547,17 +5545,21 @@ MAX_PROXY_DISPLAY = 10
 
 async def _proxy_text(uid: int) -> str:
     proxies = await asyncio.to_thread(get_user_proxies, uid)
+    text = (
+        f'{ui_head("𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
+        f'{ui_cmd("/setproxy host:port:user:pass", "add proxy")}\n'
+        f'{ui_cmd("/chkproxy", "check + remove dead")}\n'
+        f'{ui_cmd("/rmproxy host:port:user:pass", "remove proxy")}\n'
+        f'{ui_cmd("/rmproxy all", "remove all")}'
+    )
     if not proxies:
-        return (
-            f'{ui_head("𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
-            f'{ui_note("No proxies set")}'
-        )
+        return f'{text}\n\n{ui_note("No proxies set")}'
     shown = proxies[:MAX_PROXY_DISPLAY]
     lines = []
     for i, p in enumerate(shown, 1):
         lines.append(f"<code>{i}</code>{TAB}<code>{html.escape(p)}</code>")
-    text = (
-        f'{ui_head("𝗣𝗥𝗢𝗫𝗬", E_GEAR)}\n\n'
+    text += (
+        f'\n\n{ui_section("𝗦𝗮𝘃𝗲𝗱")}\n'
         f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", len(proxies))}\n\n'
         + "\n".join(lines)
     )
@@ -5566,33 +5568,6 @@ async def _proxy_text(uid: int) -> str:
         text += f"\n\n{ui_note(shown_label)}"
     return text
 
-proxy_buttons = {
-    "inline_keyboard": [
-        [
-            {
-                "text": "𝗔𝗱𝗱",
-                "callback_data": "pxy:add",
-                "style": "success",
-                "icon_custom_emoji_id": "5296587908906511469",
-            },
-            {
-                "text": "𝗥𝗲𝗺𝗼𝘃𝗲",
-                "callback_data": "pxy:remove",
-                "style": "danger",
-                "icon_custom_emoji_id": "4915853119839011973",
-            },
-        ],
-        [
-            {
-                "text": "𝗖𝗵𝗲𝗰𝗸",
-                "callback_data": "pxy:check",
-                "style": "primary",
-                "icon_custom_emoji_id": "5359719332542718652",
-            },
-        ],
-    ]
-}
-
 async def proxy_handler(message: types.Message):
     if not await _require_plan(message):
         return
@@ -5600,7 +5575,6 @@ async def proxy_handler(message: types.Message):
     await message.reply(
         await _proxy_text(uid),
         parse_mode="HTML",
-        reply_markup=proxy_buttons,
     )
 
 async def setproxy_handler(message: types.Message):
@@ -5615,21 +5589,9 @@ async def setproxy_handler(message: types.Message):
             f'{ui_cmd("/setproxy host:port:user:pass", "with auth")}\n\n'
             f'{ui_note("One per line to add several at once")}',
             parse_mode="HTML",
-            reply_markup=proxy_buttons,
         )
         return
     await _add_proxies_bulk(message, parts[1])
-
-async def callback_pxy_add(call: types.CallbackQuery, state: FSMContext):
-    await call.answer()
-    await ProxyStates.waiting_add.set()
-    await call.message.edit_text(
-        f'{ui_head("𝗔𝗗𝗗 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
-        f'{ui_cmd("host:port", "no auth")}\n'
-        f'{ui_cmd("host:port:user:pass", "with auth")}\n\n'
-        f'{ui_note("One per line, or send a .txt file")}',
-        parse_mode="HTML",
-    )
 
 def _parse_proxy_lines(text: str) -> list[str]:
     proxies = []
@@ -5647,7 +5609,7 @@ _pxy_check_inflight: set[int] = set()
 async def _check_user_proxies(uid: int, status_msg: types.Message) -> None:
     """Validate every saved proxy, drop the dead ones, render progress + summary.
 
-    Shared by the Check button and /chkproxy so both paths behave identically.
+    Shared by /chkproxy only — no button entry point.
     """
     proxies = await asyncio.to_thread(get_user_proxies, uid)
     total = len(proxies)
@@ -5738,7 +5700,7 @@ async def _check_user_proxies(uid: int, status_msg: types.Message) -> None:
             more_label = f"+{len(dead) - 10} more"
             text += f"\n{ui_note(more_label)}"
     try:
-        await status_msg.edit_text(text, parse_mode="HTML", reply_markup=proxy_buttons)
+        await status_msg.edit_text(text, parse_mode="HTML")
     except Exception:
         pass
 
@@ -5775,23 +5737,6 @@ async def chkproxy_handler(message: types.Message):
     finally:
         _pxy_check_inflight.discard(uid)
 
-async def callback_pxy_check(call: types.CallbackQuery):
-    uid = call.from_user.id
-    if uid in _pxy_check_inflight:
-        await call.answer("A check is already running", show_alert=False)
-        return
-    proxies = await asyncio.to_thread(get_user_proxies, uid)
-    if not proxies:
-        await call.answer("No proxies to check", show_alert=True)
-        return
-
-    _pxy_check_inflight.add(uid)
-    try:
-        await call.answer()
-        await _check_user_proxies(uid, call.message)
-    finally:
-        _pxy_check_inflight.discard(uid)
-
 async def _add_proxies_bulk(message: types.Message, raw_text: str):
     uid = message.from_user.id
     proxy_list = _parse_proxy_lines(raw_text)
@@ -5802,7 +5747,6 @@ async def _add_proxies_bulk(message: types.Message, raw_text: str):
             f'{ui_cmd("host:port", "no auth")}\n'
             f'{ui_cmd("host:port:user:pass", "with auth")}',
             parse_mode="HTML",
-            reply_markup=proxy_buttons,
         )
         return
 
@@ -5824,7 +5768,6 @@ async def _add_proxies_bulk(message: types.Message, raw_text: str):
                 f'<b>𝗜𝗣</b>{TAB}<code>{html.escape(str(ip_display))}</code>\n'
                 f'<b>𝗣𝗶𝗻𝗴</b>{TAB}<code>{html.escape(str(ping))}</code>',
                 parse_mode="HTML",
-                reply_markup=proxy_buttons,
             )
         else:
             err = result.get("error") or "Connection failed"
@@ -5833,7 +5776,6 @@ async def _add_proxies_bulk(message: types.Message, raw_text: str):
                 f'<b>𝗣𝗿𝗼𝘅𝘆</b>{TAB}<code>{html.escape(proxy_str)}</code>\n'
                 f'<b>𝗘𝗿𝗿𝗼𝗿</b>{TAB}<code>{html.escape(str(err))}</code>',
                 parse_mode="HTML",
-                reply_markup=proxy_buttons,
             )
         return
 
@@ -5897,72 +5839,75 @@ async def _add_proxies_bulk(message: types.Message, raw_text: str):
         f'{ui_kv("𝗔𝗹𝗶𝘃𝗲", alive)}\n'
         f'{ui_kv("𝗗𝗲𝗮𝗱", dead)}',
         parse_mode="HTML",
-        reply_markup=proxy_buttons,
     )
 
-async def proxy_add_message(message: types.Message, state: FSMContext):
-    await state.finish()
-    await _add_proxies_bulk(message, message.text or "")
-
-async def proxy_add_document(message: types.Message, state: FSMContext):
-    await state.finish()
-    try:
-        file_info = await message.bot.get_file(message.document.file_id)
-        raw = await message.bot.download_file(file_info.file_path)
-        data = raw.read() if hasattr(raw, "read") else b""
-        text = data.decode("utf-8", errors="ignore")
-    except Exception:
+async def rmproxy_handler(message: types.Message):
+    """/rmproxy host:port[:user:pass] | /rmproxy all — drop saved proxies."""
+    if not await _require_plan(message):
+        return
+    uid = message.from_user.id
+    parts = (message.text or "").split(maxsplit=1)
+    raw = parts[1].strip() if len(parts) > 1 else ""
+    if not raw:
         await message.reply(
-            f'{ui_head("𝗔𝗗𝗗 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
-            f'{ui_note("Failed to read file")}',
+            f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
+            f'{ui_cmd("/rmproxy host:port", "no auth")}\n'
+            f'{ui_cmd("/rmproxy host:port:user:pass", "with auth")}\n'
+            f'{ui_cmd("/rmproxy all", "clear the list")}\n\n'
+            f'{ui_note("One per line to remove several at once")}',
             parse_mode="HTML",
-            reply_markup=proxy_buttons,
         )
         return
-    await _add_proxies_bulk(message, text)
 
-async def callback_pxy_remove(call: types.CallbackQuery, state: FSMContext):
-    await call.answer()
-    uid = call.from_user.id
-    proxies = await asyncio.to_thread(get_user_proxies, uid)
-    if not proxies:
-        await call.answer("No proxies to remove", show_alert=True)
-        return
-    await ProxyStates.waiting_remove.set()
-    await call.message.edit_text(
-        f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
-        f'{ui_note("Send the proxy to remove, or all to clear the list")}',
-        parse_mode="HTML",
-    )
-
-async def proxy_remove_message(message: types.Message, state: FSMContext):
-    await state.finish()
-    uid = message.from_user.id
-    raw = message.text.strip()
     if raw.lower() == "all":
         await asyncio.to_thread(remove_user_proxy, uid, "all")
         await message.reply(
             f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
             f'{ui_note("All proxies removed")}',
             parse_mode="HTML",
-            reply_markup=proxy_buttons,
         )
-    else:
-        ok = await asyncio.to_thread(remove_user_proxy, uid, raw)
-        if ok:
-            await message.reply(
-                f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_OK)}\n\n'
-                f'{ui_note("Proxy removed")}',
-                parse_mode="HTML",
-                reply_markup=proxy_buttons,
-            )
-        else:
-            await message.reply(
-                f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
-                f'{ui_note("Proxy not found")}',
-                parse_mode="HTML",
-                reply_markup=proxy_buttons,
-            )
+        return
+
+    wanted = list(dict.fromkeys(_parse_proxy_lines(raw)))
+    if not wanted:
+        await message.reply(
+            f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_FAIL)}\n\n'
+            f'{ui_note("No valid proxies found")}\n\n'
+            f'{ui_cmd("host:port", "no auth")}\n'
+            f'{ui_cmd("host:port:user:pass", "with auth")}',
+            parse_mode="HTML",
+        )
+        return
+
+    saved = set(await asyncio.to_thread(get_user_proxies, uid))
+    found = [p for p in wanted if p in saved]
+    missing = [p for p in wanted if p not in saved]
+
+    if found:
+        def _drop() -> None:
+            for p in found:
+                try:
+                    remove_user_proxy(uid, p)
+                except Exception:
+                    pass
+
+        await asyncio.to_thread(_drop)
+
+    text = (
+        f'{ui_head("𝗥𝗘𝗠𝗢𝗩𝗘 𝗣𝗥𝗢𝗫𝗬", E_OK if found else E_FAIL)}\n\n'
+        f'{ui_kv("𝗥𝗲𝗺𝗼𝘃𝗲𝗱", len(found))}'
+    )
+    if found:
+        text += "\n\n" + "\n".join(
+            f"<code>{html.escape(p)}</code>" for p in found[:10])
+        if len(found) > 10:
+            text += f"\n{ui_note(f'+{len(found) - 10} more')}"
+    if missing:
+        text += f"\n\n{ui_note('Not in your list')}\n" + "\n".join(
+            f"<code>{html.escape(p)}</code>" for p in missing[:10])
+        if len(missing) > 10:
+            text += f"\n{ui_note(f'+{len(missing) - 10} more')}"
+    await message.reply(text, parse_mode="HTML")
 
 # ── Spoiler Command ──────────────────────────────────────────────────────────
 
@@ -6592,16 +6537,14 @@ dp.middleware.setup(TimingMiddleware())
 dp.register_message_handler(shop_txid_message, state=ShopStates.entering_txid, content_types=["text"])
 dp.register_message_handler(planedit_field_handler, state=PlanEditStates.waiting_field_value, content_types=["text"])
 dp.register_message_handler(planedit_add_handler, state=PlanEditStates.waiting_add_line, content_types=["text"])
-dp.register_message_handler(proxy_add_message, state=ProxyStates.waiting_add, content_types=["text"])
-dp.register_message_handler(proxy_add_document, state=ProxyStates.waiting_add, content_types=["document"])
 dp.register_message_handler(auto_forward_card_file, content_types=["document"])
-dp.register_message_handler(proxy_remove_message, state=ProxyStates.waiting_remove, content_types=["text"])
 dp.register_message_handler(exp_qty_message_handler, state=ExpStates.waiting_qty, content_types=["text"])
 
 dp.register_message_handler(start_handler, commands=["start"])
 dp.register_message_handler(proxy_handler, commands=["proxy"])
 dp.register_message_handler(setproxy_handler, commands=["setproxy"])
 dp.register_message_handler(chkproxy_handler, commands=["chkproxy"])
+dp.register_message_handler(rmproxy_handler, commands=["rmproxy"])
 dp.register_message_handler(add_adm_handler, commands=["add_adm", "rm_adm"])
 dp.register_message_handler(gkey_handler, commands=["gkey"])
 dp.register_message_handler(redeem_handler, commands=["redeem"])
@@ -6650,9 +6593,6 @@ dp.register_callback_query_handler(msh_recheck_callback, lambda c: c.data and c.
 dp.register_callback_query_handler(fb_callback, lambda c: c.data and c.data.startswith("fb:"), state="*")
 dp.register_callback_query_handler(callback_tools, lambda c: c.data == "joined_tools")
 dp.register_callback_query_handler(callback_tools_menu, lambda c: c.data == "joined_tools_menu")
-dp.register_callback_query_handler(callback_pxy_add, lambda c: c.data == "pxy:add", state="*")
-dp.register_callback_query_handler(callback_pxy_check, lambda c: c.data == "pxy:check", state="*")
-dp.register_callback_query_handler(callback_pxy_remove, lambda c: c.data == "pxy:remove", state="*")
 dp.register_callback_query_handler(callback_account, lambda c: c.data == "joined_account")
 dp.register_callback_query_handler(callback_back, lambda c: c.data == "joined_back")
 dp.register_callback_query_handler(callback_owner_panel, lambda c: c.data == "owner_panel")
