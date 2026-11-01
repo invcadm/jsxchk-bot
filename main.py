@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import html
 import io
 import json
@@ -12,6 +13,7 @@ import tempfile
 import time
 import weakref
 from collections import Counter, deque
+from datetime import datetime, timezone
 from urllib import request as _url_request, error as _url_error, parse as _url_parse
 
 import aiohttp
@@ -40,6 +42,7 @@ from database import (
     is_spoiler_enabled, set_spoiler,
     describe_state,
     DUMP_VERSION, dump_all_to_dict, restore_all_from_dict,
+    stream_dump_to_json_gz,
 )
 
 import concurrent.futures
@@ -5366,7 +5369,7 @@ async def import_handler(message: types.Message):
     if not reply or not reply.document:
         await message.reply(
             f'{ui_head("𝗗𝗕 𝗜𝗠𝗣𝗢𝗥𝗧", E_BOLT)}\n\n'
-            f'{ui_note("Reply to a DB export .json")}\n'
+            f'{ui_note("Reply to a DB export .json / .json.gz")}\n'
             f'{ui_cmd("/import confirm", "restore every table")}',
             parse_mode="HTML",
         )
@@ -5385,6 +5388,10 @@ async def import_handler(message: types.Message):
         file_info = await message.bot.get_file(reply.document.file_id)
         raw = await message.bot.download_file(file_info.file_path)
         data = raw.read() if hasattr(raw, "read") else b""
+        # Scheduled pinned backups are .json.gz; manual /export stays .json.
+        # Both decode to the same dict for restore_all_from_dict.
+        if (reply.document.file_name or "").endswith(".gz"):
+            data = gzip.decompress(data)
         dump = json.loads(data.decode("utf-8", errors="strict"))
     except Exception as e:
         await message.reply(
@@ -5429,6 +5436,105 @@ async def import_handler(message: types.Message):
         + f'\n\n{ui_note("Caches cleared")}',
         parse_mode="HTML",
     )
+
+# ── Scheduled DB backup (pinned, replaced every DB_EXPORT_INTERVAL) ─────────
+# The tiny old document edit trick Telegram offers cannot rewrite a document,
+# so "editing the database file" means: delete our previous pinned backup,
+# upload a fresh one, pin it, remember its message id in bot_settings.
+
+_DB_EXPORT_GROUP_ID = int(os.getenv("DB_EXPORT_GROUP_ID", "0") or 0)
+_DB_EXPORT_INTERVAL = max(
+    600.0, float(os.getenv("DB_EXPORT_INTERVAL", "7200") or 7200))
+_DB_EXPORT_PIN_KEY = "db_export_pin_id"
+_DB_EXPORT_BOOT_DELAY = 60.0
+
+
+def _db_export_caption(meta: dict) -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    lines = [ui_kv("𝗗𝗮𝘁𝗲", stamp)]
+    for table, info in meta.get("tables", {}).items():
+        row_note = f'{info["rows"]}/{info["total"]}' if info.get("capped") \
+            else f'{info["total"]}'
+        tail = " ⚠" if info.get("capped") else ""
+        lines.append(ui_kv(table.replace("_", " ").title(), f"{row_note}{tail}"))
+    if meta.get("files"):
+        lines.append(ui_kv("Files", ", ".join(meta["files"])))
+    lines.append(ui_kv("𝗦𝗶𝘇𝗲", f"{meta.get('bytes', 0) / 1_048_576:.1f} MB"))
+    return (
+        f'{ui_head("𝗗𝗔𝗧𝗔𝗕𝗔𝗦𝗘 𝗕𝗔𝗖𝗞𝗨𝗣", E_OK)}\n\n'
+        + "\n".join(lines)
+        + f'\n\n{ui_note("Auto-pinned dump. Restore with /import confirm")}'
+    )
+
+
+async def _db_export_job() -> str | None:
+    """Build + send + pin one backup. Returns a status string for callers."""
+    if not _DB_EXPORT_GROUP_ID:
+        return "DB_EXPORT_GROUP_ID is not set"
+
+    def _build() -> tuple[str, dict]:
+        path = os.path.join(tempfile.gettempdir(),
+                            f"db_export_{int(time.time())}.json.gz")
+        meta = stream_dump_to_json_gz(path)
+        return path, meta
+
+    t0 = time.perf_counter()
+    path, meta = await asyncio.to_thread(_build)
+    try:
+        with open(path, "rb") as fh:
+            sent = await bot.send_document(
+                _DB_EXPORT_GROUP_ID,
+                types.InputFile(fh),
+                caption=_db_export_caption(meta),
+                parse_mode="HTML",
+                disable_notification=True,
+            )
+    except Exception as e:
+        logger.error("DB backup send failed: %s (%.1fs)", e,
+                     time.perf_counter() - t0)
+        return f"send failed: {e}"
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+    try:
+        await sent.pin(disable_notification=False)
+    except Exception as e:
+        logger.warning("DB backup pin failed: %s", e)
+
+    old_id = await asyncio.to_thread(db_get_setting, _DB_EXPORT_PIN_KEY, None)
+    if old_id and str(old_id).isdigit():
+        try:
+            await bot.delete_message(
+                _DB_EXPORT_GROUP_ID, int(old_id))
+        except Exception:
+            pass
+    await asyncio.to_thread(
+        db_set_setting, _DB_EXPORT_PIN_KEY, str(sent.message_id))
+
+    took = time.perf_counter() - t0
+    logger.info(
+        "DB backup pinned: msg=%s size=%.1fMB took=%.1fs tables=%s",
+        sent.message_id, meta.get("bytes", 0) / 1_048_576, took,
+        {k: v["rows"] for k, v in meta.get("tables", {}).items()},
+    )
+    return "ok"
+
+
+async def _db_export_loop() -> None:
+    if not _DB_EXPORT_GROUP_ID:
+        logger.info("DB backup loop disabled: DB_EXPORT_GROUP_ID unset")
+        return
+    await asyncio.sleep(_DB_EXPORT_BOOT_DELAY)
+    while True:
+        try:
+            await _db_export_job()
+        except Exception:
+            logger.exception("DB backup job crashed")
+        await asyncio.sleep(_DB_EXPORT_INTERVAL)
+
 
 MAX_PROXY_DISPLAY = 10
 
@@ -6496,6 +6602,14 @@ async def _on_startup(_dp):
         "/".join(str(e.limit) for e in SHOPIFY_ENGINES.endpoints),
         ", ".join(SHOPIFY_ENGINE_URLS),
     )
+    # Scheduled pinned DB backup (2h cycle) — only when a target group is set.
+    if _DB_EXPORT_GROUP_ID:
+        asyncio.get_event_loop().create_task(_db_export_loop())
+        logger.info(
+            "DB backup loop on: group=%s every %.0fs", _DB_EXPORT_GROUP_ID,
+            _DB_EXPORT_INTERVAL)
+    else:
+        logger.info("DB backup loop off: DB_EXPORT_GROUP_ID unset")
 
 def _run_polling_with_retries():
     retry_delay = 5

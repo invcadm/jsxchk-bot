@@ -1,9 +1,10 @@
-"""
+﻿"""
 Plan-based system backed by MySQL on Railway.
 All functions are synchronous — callers wrap with asyncio.to_thread if needed.
 """
 
 import os
+import gzip
 import re
 import time
 import secrets
@@ -17,7 +18,7 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import pymysql
-from pymysql.cursors import DictCursor
+from pymysql.cursors import DictCursor, SSCursor
 
 logger = logging.getLogger(__name__)
 
@@ -941,6 +942,143 @@ _DUMP_TABLES = (
     "plans", "redeem_keys", "premium_users", "user_proxies",
     "bot_settings", "charges", "stealer_cards", "known_users",
 )
+
+
+# Per-table SELECTs shared by dump_all_to_dict() and the streaming dumper
+# below, so both snapshots always contain the same columns.
+_DUMP_QUERIES: dict[str, str] = {
+    "plans": "SELECT plan_key, name, days, workers, price, gates FROM plans",
+    "redeem_keys": "SELECT key_str, plan_key, used, used_by, used_at FROM redeem_keys",
+    "premium_users": "SELECT user_id, data FROM premium_users",
+    "user_proxies": "SELECT user_id, proxy FROM user_proxies ORDER BY id",
+    "bot_settings": "SELECT skey, sval FROM bot_settings",
+    "charges": "SELECT user_id, username, first_name, charged_at FROM charges ORDER BY id",
+    "stealer_cards": "SELECT card, username, created_at, gate, status FROM stealer_cards ORDER BY id DESC",
+    "known_users": "SELECT user_id, first_seen, last_seen, username FROM known_users ORDER BY user_id",
+}
+
+def _dump_row(table: str, row: dict):
+    """Same value shapes dump_all_to_dict() produces, applied on one row."""
+    if table == "premium_users":
+        data = row.get("data")
+        return {"user_id": row.get("user_id"),
+                "data": json.loads(data) if isinstance(data, str) else data}
+    if table == "redeem_keys":
+        return {"key_str": row.get("key_str"), "plan_key": row.get("plan_key"),
+                "used": int(row.get("used") or 0), "used_by": row.get("used_by"),
+                "used_at": row.get("used_at")}
+    if table == "stealer_cards":
+        return {"card": row.get("card"), "username": row.get("username"),
+                "created_at": row.get("created_at"), "gate": row.get("gate"),
+                "status": row.get("status")}
+    return dict(row)
+
+
+def stream_dump_to_json_gz(path: str, *, stealer_cap: int = 1_500_000,
+                           raw_cap: int = 200_000_000) -> dict:
+    """Stream the exact dump_all_to_dict() payload into a .json.gz file.
+
+    MySQL's SSCursor keeps one fetched block at a time in memory, so a
+    multi-million-row stealer_cards table never sits in the heap. The output
+    file is a plain (gzip-compressed) JSON object: read it with
+    gzip.decompress() and json.loads(), and you get the same structure
+    dump_all_to_dict() returns - /import accepts both without changes.
+
+    stealer_cap bounds the giant table (newest rows first via ORDER BY id
+    DESC). raw_cap stops mid-table once uncompressed JSON passes the limit,
+    keeping the file inside Telegram's 50 MB document budget. Returns a
+    {"tables": {name: {rows, capped, total}}, "files": [...], "path": ...}
+    meta dict for the export caption.
+    """
+    meta: dict = {"tables": {}, "files": [], "bytes": 0}
+    conn = _get_conn()
+    try:
+        cur = conn.cursor(SSCursor)
+        try:
+            with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as gz:
+                first = True
+
+                def key(name: str) -> None:
+                    nonlocal first
+                    if not first:
+                        gz.write(",")
+                    first = False
+                    gz.write(json.dumps(name, ensure_ascii=False))
+
+                def array(rows) -> None:
+                    gz.write("[")
+                    gz.write(",".join(
+                        json.dumps(r, ensure_ascii=False, separators=(",", ":"),
+                                   default=str)
+                        for r in rows))
+                    gz.write("]")
+
+                for table in _DUMP_TABLES:
+                    total_row = _exec(
+                        f"SELECT COUNT(*) AS c FROM {table}", fetch="one")
+                    total = int(total_row["c"]) if total_row else 0
+                    capped = False
+                    sql = _DUMP_QUERIES[table]
+                    if table == "stealer_cards":
+                        # ~120 raw bytes per row keeps the gzip well inside the
+                        # Telegram document limit even at full cap.
+                        if total > stealer_cap:
+                            sql += f" LIMIT {stealer_cap}"
+                            capped = True
+                    key(table)
+                    cur.execute(sql)
+                    cols = None
+                    n = 0
+                    raw = 0
+                    gz.write("[")
+                    while True:
+                        block = cur.fetchmany(2000)
+                        if not block:
+                            break
+                        if cols is None:
+                            cols = [d[0] for d in cur.description]
+                        chunk = ",".join(
+                            json.dumps(_dump_row(table, dict(zip(cols, r))),
+                                       ensure_ascii=False,
+                                       separators=(",", ":"),
+                                       default=str)
+                            for r in block)
+                        gz.write(("," if n else "") + chunk)
+                        n += len(block)
+                        raw += len(chunk) + 1
+                        if raw > raw_cap:
+                            capped = True
+                            break
+                    gz.write("]")
+                    meta["tables"][table] = (
+                        {"rows": n, "capped": capped, "total": total})
+
+                files: dict = {}
+                for name, fpath in _DUMP_FILES.items():
+                    try:
+                        if os.path.exists(fpath):
+                            with open(fpath, "r") as fh:
+                                files[name] = json.load(fh)
+                                meta["files"].append(name)
+                    except Exception as exc:
+                        logger.warning("dump: skipping %s: %s", name, exc)
+                key("files")
+                # Same shape as dump_all_to_dict(): a {name: contents} object,
+                # NOT an array — restore_all_from_dict() calls files.items().
+                gz.write(json.dumps(files, ensure_ascii=False,
+                                    separators=(",", ":"), default=str))
+
+                key("__version__")
+                gz.write(json.dumps(DUMP_VERSION))
+                gz.write("}")
+        finally:
+            cur.close()
+    finally:
+        _put_conn(conn)
+
+    meta["bytes"] = os.path.getsize(path)
+    return meta
+
 
 
 def dump_all_to_dict() -> dict:
