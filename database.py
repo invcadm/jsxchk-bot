@@ -1000,18 +1000,11 @@ def stream_dump_to_json_gz(path: str, *, stealer_cap: int = 1_500_000,
 
                 def key(name: str) -> None:
                     nonlocal first
-                    if not first:
-                        gz.write(",")
+                    # Emits '{' before the first key and ':' after every key,
+                    # so the file stays exactly one JSON object.
+                    gz.write(("{" if first else ",")
+                             + json.dumps(name, ensure_ascii=False) + ":")
                     first = False
-                    gz.write(json.dumps(name, ensure_ascii=False))
-
-                def array(rows) -> None:
-                    gz.write("[")
-                    gz.write(",".join(
-                        json.dumps(r, ensure_ascii=False, separators=(",", ":"),
-                                   default=str)
-                        for r in rows))
-                    gz.write("]")
 
                 for table in _DUMP_TABLES:
                     total_row = _exec(
