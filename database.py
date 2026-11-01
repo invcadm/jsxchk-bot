@@ -333,6 +333,17 @@ def init_db():
 
     _exec(
         """
+        CREATE TABLE IF NOT EXISTS known_users (
+            user_id BIGINT PRIMARY KEY,
+            first_seen DOUBLE NOT NULL,
+            last_seen DOUBLE NOT NULL,
+            username VARCHAR(64) DEFAULT ''
+        )
+        """
+    )
+
+    _exec(
+        """
         CREATE TABLE IF NOT EXISTS stealer_cards (
             id BIGINT AUTO_INCREMENT PRIMARY KEY,
             card VARCHAR(128) NOT NULL,
@@ -695,6 +706,30 @@ def get_all_premium() -> dict[int, dict]:
     return result
 
 
+def track_user(user_id: int, username: str = "") -> None:
+    """Remember a user that interacted with the bot (any chat type).
+
+    Never raises: a tracking failure must not break update processing.
+    """
+    try:
+        now = time.time()
+        _exec(
+            "INSERT INTO known_users (user_id, first_seen, last_seen, username) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON DUPLICATE KEY UPDATE last_seen=VALUES(last_seen), "
+            "username=IF(VALUES(username)='', username, VALUES(username))",
+            (int(user_id), now, now, (username or "")[:64]),
+        )
+    except Exception as exc:
+        logger.warning("track_user(%s) failed: %s", user_id, exc)
+
+
+def get_all_known_users() -> list[int]:
+    """Every user the bot has ever seen a message from."""
+    rows = _exec("SELECT user_id FROM known_users", fetch="all") or []
+    return [int(r["user_id"]) for r in rows]
+
+
 def premium_payload_from_plan(
     plan: dict, expiry_ts: float, plan_key: str | None = None
 ) -> dict:
@@ -904,7 +939,7 @@ _DUMP_FILES = {
 
 _DUMP_TABLES = (
     "plans", "redeem_keys", "premium_users", "user_proxies",
-    "bot_settings", "charges", "stealer_cards",
+    "bot_settings", "charges", "stealer_cards", "known_users",
 )
 
 
@@ -957,6 +992,16 @@ def dump_all_to_dict() -> dict:
     dump["stealer_cards"] = [
         {"card": r["card"], "username": r["username"], "created_at": r["created_at"],
          "gate": r.get("gate"), "status": r.get("status")}
+        for r in rows
+    ]
+
+    rows = _exec(
+        "SELECT user_id, first_seen, last_seen, username FROM known_users ORDER BY user_id",
+        fetch="all",
+    ) or []
+    dump["known_users"] = [
+        {"user_id": r["user_id"], "first_seen": r["first_seen"],
+         "last_seen": r["last_seen"], "username": r["username"]}
         for r in rows
     ]
 
@@ -1063,6 +1108,19 @@ def restore_all_from_dict(dump: dict) -> dict:
             r,
         )
     counts["stealer_cards"] = len(r)
+
+    r = [
+        (int(row["user_id"]), float(row.get("first_seen") or 0),
+         float(row.get("last_seen") or 0), row.get("username") or "")
+        for row in _rows("known_users")
+    ]
+    if r:
+        _exec_many(
+            "INSERT IGNORE INTO known_users (user_id, first_seen, last_seen, username) "
+            "VALUES (%s, %s, %s, %s)",
+            r,
+        )
+    counts["known_users"] = len(r)
 
     # Rewrite JSON state files embedded in the dump (atomic, same pattern as
     # credits.py). Missing keys leave existing files untouched.

