@@ -2007,6 +2007,14 @@ _DEFAULT_SHOPIFY_API_URLS = (
     "https://vast-savannah-56746-8411484f7bc2.herokuapp.com",
     "https://sheltered-taiga-34652-a142284abbdb.herokuapp.com",
     "https://immense-peak-97417-ffffccaa379c.herokuapp.com",
+    "https://young-woodland-26181-73f1bcfa2b42.herokuapp.com",
+    "https://morning-hamlet-47918-fc94de95084c.herokuapp.com",
+    "https://powerful-shelf-96732-3db7d3c64138.herokuapp.com",
+    "https://stormy-bastion-48426-b1be5760aa3f.herokuapp.com",
+    "https://thawing-bayou-45324-d58beba0b44f.herokuapp.com",
+    "https://vast-atoll-75537-1ba0037b3a4a.herokuapp.com",
+    "https://salty-dusk-80126-ecb2239db677.herokuapp.com",
+    "https://mysterious-dusk-07459-e2aa246e6c3a.herokuapp.com",
 )
 _ENGINE_FAILURE_THRESHOLD = max(
     1, int(os.getenv("ENGINE_FAILURE_THRESHOLD", "3")))
