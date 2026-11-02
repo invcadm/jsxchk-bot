@@ -96,7 +96,7 @@ gained one branch at its entry point for `LB_ENABLED`.
 | Needs MySQL to shard | yes | yes | yes |
 | Workers | child process per shard | subprocess per shard | container per shard |
 | Survives a worker crash | update is lost | replayed | replayed |
-| Fits one Render service | **yes** | needs Redis add-on | no (see below) |
+| Fits a single host | **yes** | needs Redis add-on | no (see below) |
 
 All three use the same router (`routing.py`) and the same handlers, so the
 stickiness rules apply to all of them. Start with **simple**; move up only when
@@ -150,29 +150,6 @@ change.
 * A webhook left over from `scripts/set_webhook.py` makes `getUpdates` return
   409, so the supervisor calls `deleteWebhook` on start. Going back to webhook
   mode means re-running `set_webhook.py`.
-
----
-
-## Deploying to Render
-
-Use **simple mode**, as one Render service. A Render persistent disk
-[attaches to a single service instance only](https://render.com/docs/disks), and
-a service with a disk cannot scale to multiple instances — so the compose layout
-below (four worker services sharing `/data` for `orders.json`/`settings.json`)
-has no equivalent there. Simple mode is one process tree on one filesystem, so
-one service with one disk is all it needs.
-
-* Service type: **Background Worker** (not a Web Service — there is no HTTP
-  listener to bind, and a free Web Service would be spun down when idle).
-* Start command: `python main.py`, with `LB_ENABLED=1`, `BOT_TOKEN` and
-  `MYSQL_URL` in the environment.
-* Set `LB_SHARDS` to match the instance's memory, not its CPU count. Each shard
-  is a full bot process: the per-process caps in `.env.example`
-  (`HEAVY_MAX`, `FAST_THREAD_POOL_SIZE`, `DB_POOL_SIZE`, …) multiply by
-  `LB_SHARDS`, and the defaults assume four of them. On a small instance start
-  at `LB_SHARDS=1` and raise it once you have measured.
-* Point `MYSQL_URL` at your managed MySQL. Once it is set, the clamp above lifts
-  by itself.
 
 ---
 

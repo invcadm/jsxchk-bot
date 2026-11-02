@@ -11,9 +11,9 @@ The trade is durability: updates sitting in a pipe or in a dying child's memory
 are lost.  When that matters, use the Redis path (``LB_MODE=redis``, or the
 webhook ingress under docker-compose), which acks and can replay every update.
 
-One process tree on one filesystem is also what a single Render service is, so
-this is the shape that deploys there: a Render disk attaches to one instance
-only, which the multi-service compose layout cannot satisfy.
+One process tree on one filesystem is also what a single host with a persistent
+disk is, so this is the shape that deploys there: the disk attaches to one
+machine only, which the multi-service compose layout cannot satisfy.
 
 Updates are read as raw Bot API JSON rather than through aiogram, because
 ``types.Update(...).to_python()`` shifts ``date`` by the local UTC offset and

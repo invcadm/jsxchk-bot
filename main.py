@@ -1993,7 +1993,7 @@ _SH_RETRY_HARD_DECLINES = os.getenv(
 # -- Remote Shopify chk engine ------------------------------------------------
 # Checks are fanned out across every configured engine. Each endpoint gets an
 # equal round-robin share and its own slice of the aggregate concurrency cap,
-# so one slow Render instance cannot absorb the whole queue. An endpoint that
+# so one slow engine instance cannot absorb the whole queue. An endpoint that
 # repeatedly times out is parked for a cooldown and retried automatically.
 #
 # SHOPIFY_API_URLS is a comma/space separated list. SHOPIFY_API_URL remains a
