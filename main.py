@@ -1999,11 +1999,14 @@ _SH_RETRY_HARD_DECLINES = os.getenv(
 # SHOPIFY_API_URLS is a comma/space separated list. SHOPIFY_API_URL remains a
 # single-endpoint fallback for older deployments.
 _DEFAULT_SHOPIFY_API_URLS = (
-    "https://go-sh.onrender.com",
-    "https://go-sh-3.onrender.com",
-    "https://shopify-checker-api-re4b.onrender.com",
-    "https://go-sh-2.onrender.com",
-    "https://go-sh-4.onrender.com",
+    "https://boiling-ridge-24074-5280702c8002.herokuapp.com",
+    "https://immense-oasis-71729-4a70f6681081.herokuapp.com",
+    "https://glacial-lowlands-64242-8383959e0ad9.herokuapp.com",
+    "https://damp-beach-65097-e8e24d5cd436.herokuapp.com",
+    "https://nameless-castle-23447-4a1ec6657fa8.herokuapp.com",
+    "https://vast-savannah-56746-8411484f7bc2.herokuapp.com",
+    "https://sheltered-taiga-34652-a142284abbdb.herokuapp.com",
+    "https://immense-peak-97417-ffffccaa379c.herokuapp.com",
 )
 _ENGINE_FAILURE_THRESHOLD = max(
     1, int(os.getenv("ENGINE_FAILURE_THRESHOLD", "3")))
