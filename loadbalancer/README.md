@@ -64,6 +64,7 @@ one user on one worker, so all of that behaves exactly as it does today.
 | File | Purpose |
 |---|---|
 | `lb/simple.py` | **default** `python main.py` mode: polls, routes over child stdin, no Redis |
+| `engine_pool.py` | least-connections pool for the 16 Shopify checkout hosts |
 | `lb/ingress.py` | aiohttp webhook receiver; validates, dedupes, XADDs to a shard |
 | `lb/standalone.py` | `LB_MODE=redis`: polls Telegram, routes onto streams, supervises workers |
 | `lb/worker.py` | one shard consumer; imports `main.py`, calls `dp.process_update` |
@@ -101,6 +102,46 @@ gained one branch at its entry point for `LB_ENABLED`.
 All three use the same router (`routing.py`) and the same handlers, so the
 stickiness rules apply to all of them. Start with **simple**; move up only when
 losing an occasional update actually costs you something.
+
+---
+
+## Shopify checkout engine pool
+
+`/sh` and `/msh` send each card through `loadbalancer/engine_pool.py`, which
+load-balances across every host in `SHOPIFY_API_URLS`:
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `ENGINE_ENDPOINT_CONCURRENCY` | 200 | simultaneous checkouts per host |
+| `ENGINE_MAX_CONCURRENCY` | 3200 | aggregate cap (16 hosts x 200) |
+| `ENGINE_FAILURE_THRESHOLD` | 3 | consecutive failures before a host is parked |
+| `ENGINE_COOLDOWN` | 90 | seconds a failed host stays out of rotation |
+| `ENGINE_QUEUE_TIMEOUT` | 60 | max wait for a free engine slot |
+
+Selection is **least-connections** with a round-robin tie-break, so a slow host
+sheds load instead of making the other 15 idle. The aiohttp connector uses the
+same per-host and aggregate limits.
+
+At the full 3200 slots the process can hold ~3200 engine sockets. Raise the
+host's file-descriptor limit (`ulimit -n 65535`) or lower
+`ENGINE_ENDPOINT_CONCURRENCY`; the default container limit is often 1024.
+
+These are concurrency limits, not a fixed requests-per-second rate. At a 10s
+engine response time, 200 in-flight checks per host is roughly 20 checks/s per
+host (about 320/s across all 16).
+
+`/msh` still runs `min(plan.workers, MSH_MAX_WORKERS, cards)` checks at once.
+Raise the plan's `workers` in the plan editor when a single run should consume
+the whole pool.
+
+In any sharded deployment (simple `LB_ENABLED` children or the Compose
+workers) every process owns its own pool. Divide the bot-wide budget per
+worker to keep the total at 200 per host. With 4 workers:
+
+```dotenv
+ENGINE_ENDPOINT_CONCURRENCY=50
+ENGINE_MAX_CONCURRENCY=800
+```
 
 ---
 

@@ -1,5 +1,8 @@
 FROM python:3.11-slim
 
+# Heroku captures stdout; unbuffered output makes `heroku logs --tail` live.
+ENV PYTHONUNBUFFERED=1
+
 WORKDIR /app
 
 COPY requirements.txt .

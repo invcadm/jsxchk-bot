@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import contextlib
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import pymysql
 from pymysql.cursors import DictCursor, SSCursor
@@ -93,9 +93,9 @@ def _parse_url() -> dict:
         target = {
             "host": parsed.hostname,
             "port": parsed.port or 3306,
-            "user": parsed.username,
-            "password": parsed.password,
-            "database": parsed.path.lstrip("/"),
+            "user": unquote(parsed.username or ""),
+            "password": unquote(parsed.password or ""),
+            "database": unquote(parsed.path.lstrip("/")),
         }
     _conn_kwargs = {
         **target,

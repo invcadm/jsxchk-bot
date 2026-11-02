@@ -45,6 +45,8 @@ from database import (
     stream_dump_to_json_gz,
 )
 
+from loadbalancer.engine_pool import ShopifyEnginePool
+
 import concurrent.futures
 import functools
 
@@ -95,11 +97,15 @@ _HEAVY_QUEUE_TIMEOUT = float(os.getenv("HEAVY_QUEUE_TIMEOUT", "300"))
 # hundreds of sockets.
 _API_MAX_INFLIGHT = int(os.getenv("API_MAX_INFLIGHT", "64"))
 _API_RETRY_LIMIT = int(os.getenv("API_RETRY_LIMIT", "3"))
-# Engine checkout requests are async (aiohttp), not thread-pool jobs. This is
-# the aggregate cap across every /sh and /msh run: per-run concurrency stays
-# exactly the plan's `workers` value, and the aggregate is high enough that
-# several premium runs do not queue behind one another.
-_ENGINE_MAX_CONCURRENCY = max(1, int(os.getenv("ENGINE_MAX_CONCURRENCY", "512")))
+# Engine checkout requests are async (aiohttp), not thread-pool jobs. Each of
+# the 16 Heroku hosts gets its own hard slot count (200), and the aggregate cap
+# is the full pool (3200). The load balancer in loadbalancer/engine_pool.py
+# assigns work to the least-loaded healthy host, so one slow dyno cannot make
+# the other 15 idle. Per-run concurrency still follows the plan's `workers`.
+_ENGINE_ENDPOINT_CONCURRENCY = max(
+    1, int(os.getenv("ENGINE_ENDPOINT_CONCURRENCY", "200")))
+_ENGINE_MAX_CONCURRENCY = max(
+    1, int(os.getenv("ENGINE_MAX_CONCURRENCY", "3200")))
 _ENGINE_QUEUE_TIMEOUT = float(os.getenv("ENGINE_QUEUE_TIMEOUT", "60"))
 
 # Hard ceiling on any single Telegram API call, including the getUpdates
@@ -1383,10 +1389,10 @@ LIVE_RESPONSES = frozenset({
 _MAX_INLINE = 10
 _DEFAULT_MASS_LIMIT = 50
 _MSH_CONCURRENCY = 3
-# Each plan's `workers` decides its own /msh concurrency.  This is only a safety
+# Each plan's `workers` decides its own /msh concurrency. This is only a safety
 # backstop so a restored/hand-edited plan with an absurd worker count can't spawn
-# unbounded tasks: it defaults to the heavy-pool size because worker coroutines
-# beyond that can't get a gate slot anyway (they'd just wait on _heavy_sem).
+# unbounded tasks: it defaults to the engine pool's aggregate cap, which is the
+# most checkouts that can actually be in flight at once.
 # Operators may lower/raise it deliberately via env.
 _MSH_MAX_WORKERS = max(1, int(os.getenv("MSH_MAX_WORKERS", str(_ENGINE_MAX_CONCURRENCY))))
 
@@ -2180,104 +2186,13 @@ def _classify_shopify_payload(body: str, http_status: int | None = None,
     }
 
 
-class _EngineEndpoint:
-    __slots__ = ("url", "limit", "inflight", "failures", "cooldown_until",
-                 "requests", "errors", "last_error")
-
-    def __init__(self, url: str, limit: int) -> None:
-        self.url = url
-        self.limit = limit
-        self.inflight = 0
-        self.failures = 0
-        self.cooldown_until = 0.0
-        self.requests = 0
-        self.errors = 0
-        self.last_error = ""
-
-
-class _ShopifyEnginePool:
-    """Equal-share round-robin over the configured checkout engines.
-
-    The cursor advances on every pick, including retries, so one card cannot
-    hammer the same host after a timeout. Each endpoint has its own semaphore
-    sized to an equal slice of `_ENGINE_MAX_CONCURRENCY`; the global semaphore
-    remains the absolute ceiling. Repeated hard failures park an endpoint for
-    a short cooldown instead of burning every card on it.
-    """
-
-    def __init__(self, urls: list[str], total_limit: int) -> None:
-        self.urls = list(urls)
-        count = max(1, len(self.urls))
-        base, remainder = divmod(max(0, total_limit), count)
-        # Spread the remainder across the first endpoints so the pool uses
-        # exactly `total_limit` slots instead of rounding every endpoint up.
-        limits = [max(1, base + (1 if i < remainder else 0))
-                  for i in range(count)]
-        self.endpoints = [
-            _EngineEndpoint(url, limit)
-            for url, limit in zip(self.urls, limits)
-        ]
-        self._cursor = 0
-        self._sems: dict[str, asyncio.Semaphore] = {}
-
-    def semaphore(self, endpoint: _EngineEndpoint) -> asyncio.Semaphore:
-        # Created on the bot's real event loop, not at import time.
-        sem = self._sems.get(endpoint.url)
-        if sem is None:
-            sem = asyncio.Semaphore(endpoint.limit)
-            self._sems[endpoint.url] = sem
-        return sem
-
-    def pick(self) -> _EngineEndpoint:
-        now = time.monotonic()
-        count = len(self.endpoints)
-        first = self._cursor % count
-        fallback = None
-        for offset in range(count):
-            endpoint = self.endpoints[(first + offset) % count]
-            if now >= endpoint.cooldown_until:
-                self._cursor = (first + offset + 1) % count
-                return endpoint
-            if fallback is None or endpoint.cooldown_until < fallback.cooldown_until:
-                fallback = endpoint
-        # Every endpoint is cooling down: probe the one whose cooldown expires
-        # first instead of failing the card without sending a request.
-        self._cursor = (self.endpoints.index(fallback) + 1) % count
-        return fallback
-
-    def note_success(self, endpoint: _EngineEndpoint) -> None:
-        endpoint.failures = 0
-        endpoint.cooldown_until = 0.0
-
-    def note_failure(self, endpoint: _EngineEndpoint, reason: str) -> None:
-        endpoint.failures += 1
-        endpoint.errors += 1
-        endpoint.last_error = reason[:160]
-        if endpoint.failures >= _ENGINE_FAILURE_THRESHOLD:
-            endpoint.cooldown_until = time.monotonic() + _ENGINE_COOLDOWN
-            logger.warning(
-                "Engine %s parked for %.0fs after %d consecutive failures: %s",
-                endpoint.url, _ENGINE_COOLDOWN, endpoint.failures,
-                endpoint.last_error,
-            )
-
-    def snapshot(self) -> list[dict]:
-        now = time.monotonic()
-        return [
-            {
-                "url": ep.url,
-                "inflight": ep.inflight,
-                "requests": ep.requests,
-                "errors": ep.errors,
-                "failures": ep.failures,
-                "cooldown": max(0.0, ep.cooldown_until - now),
-            }
-            for ep in self.endpoints
-        ]
-
-
-SHOPIFY_ENGINES = _ShopifyEnginePool(
-    SHOPIFY_ENGINE_URLS, _ENGINE_MAX_CONCURRENCY)
+SHOPIFY_ENGINES = ShopifyEnginePool(
+    SHOPIFY_ENGINE_URLS,
+    per_endpoint_limit=_ENGINE_ENDPOINT_CONCURRENCY,
+    total_limit=_ENGINE_MAX_CONCURRENCY,
+    failure_threshold=_ENGINE_FAILURE_THRESHOLD,
+    cooldown=_ENGINE_COOLDOWN,
+)
 
 _engine_sem: asyncio.Semaphore | None = None
 _engine_session: aiohttp.ClientSession | None = None
@@ -2296,8 +2211,11 @@ def _get_engine_session() -> aiohttp.ClientSession:
         _engine_session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(
                 limit=_ENGINE_MAX_CONCURRENCY,
-                limit_per_host=0,
+                # The pool semaphores are the primary cap; this is a second
+                # guard at the socket layer so one host cannot exceed its 200.
+                limit_per_host=_ENGINE_ENDPOINT_CONCURRENCY,
                 ttl_dns_cache=300,
+                enable_cleanup_closed=True,
             ),
             timeout=aiohttp.ClientTimeout(total=None),  # per-request below
             trust_env=False,
@@ -2308,15 +2226,14 @@ def _get_engine_session() -> aiohttp.ClientSession:
 async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
                                 timeout: float, queue_timeout: float,
                                 run_stats: dict | None = None) -> dict:
-    """Async GET against one checkout engine in the pool.
+    """Async GET against the least-loaded healthy engine in the pool.
 
     Being async matters: a timed-out checkout is actually cancelled, so the
     worker can retry on a fresh proxy instead of leaving a thread (and a gate
-    slot) stuck for minutes. The round-robin cursor advances per attempt, so
-    retries move to the next engine instead of repeating a dead host.
+    slot) stuck for minutes. The pool picks by in-flight count, so retries and
+    new cards move away from a slow or parked host.
     """
     endpoint = SHOPIFY_ENGINES.pick()
-    endpoint.requests += 1
     url = f"{endpoint.url}?{_url_parse.quote(card, safe='')}"
     if proxy_raw:
         url += "&proxy=" + _url_parse.quote(proxy_raw.strip(), safe="")
@@ -2336,6 +2253,8 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
             f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
         ) from exc
 
+    request_started = time.perf_counter()
+    latency_ms: int | None = None
     try:
         if run_stats is not None:
             run_stats["inflight"] = run_stats.get("inflight", 0) + 1
@@ -2353,6 +2272,7 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
         ) as resp:
             body = await resp.text()
             http_status = resp.status
+            latency_ms = int((time.perf_counter() - request_started) * 1000)
     except asyncio.TimeoutError:
         SHOPIFY_ENGINES.note_failure(endpoint, "request timeout")
         raise
@@ -2374,7 +2294,7 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
                         "ENGINE_ERROR")):
         SHOPIFY_ENGINES.note_failure(endpoint, code)
     else:
-        SHOPIFY_ENGINES.note_success(endpoint)
+        SHOPIFY_ENGINES.note_success(endpoint, latency_ms)
     return result
 
 async def run_shopify_check(card: str, user_id: int,
@@ -6626,10 +6546,9 @@ async def _on_startup(_dp):
     # so a blank-wallet or lost-orders bug is one log line away.
     logger.info("State: %s", describe_state())
     logger.info(
-        "Shopify engines (%d, slots=%s): %s",
-        len(SHOPIFY_ENGINE_URLS),
-        "/".join(str(e.limit) for e in SHOPIFY_ENGINES.endpoints),
-        ", ".join(SHOPIFY_ENGINE_URLS),
+        "Shopify engine pool: %d hosts x %d slots (global cap %d): %s",
+        len(SHOPIFY_ENGINE_URLS), _ENGINE_ENDPOINT_CONCURRENCY,
+        _ENGINE_MAX_CONCURRENCY, ", ".join(SHOPIFY_ENGINE_URLS),
     )
     # Scheduled pinned DB backup (2h cycle) — only when a target group is set.
     if _DB_EXPORT_GROUP_ID:

@@ -34,6 +34,11 @@ x-worker-env: &worker-env
   PROGRESS_EDITS_PER_SECOND: ${PROGRESS_EDITS_PER_SECOND:-5}
   DB_POOL_SIZE: ${DB_POOL_SIZE:-8}
   MSH_MAX_WORKERS: ${MSH_MAX_WORKERS:-8}
+  # 4 workers x 50 = 200 concurrent checkouts per Shopify host bot-wide.
+  ENGINE_ENDPOINT_CONCURRENCY: ${ENGINE_ENDPOINT_CONCURRENCY:-50}
+  ENGINE_MAX_CONCURRENCY: ${ENGINE_MAX_CONCURRENCY:-800}
+  ENGINE_FAILURE_THRESHOLD: ${ENGINE_FAILURE_THRESHOLD:-3}
+  ENGINE_COOLDOWN: ${ENGINE_COOLDOWN:-90}
   # Optional MTProto creds for /exp. TG_API_ID must stay numeric (main.py does
   # int() at import), so the default is 0 rather than an empty string.
   TG_API_ID: ${TG_API_ID:-0}
