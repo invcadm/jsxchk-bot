@@ -2194,30 +2194,34 @@ SHOPIFY_ENGINES = ShopifyEnginePool(
     cooldown=_ENGINE_COOLDOWN,
 )
 
-_engine_sem: asyncio.Semaphore | None = None
 _engine_session: aiohttp.ClientSession | None = None
 
 
-def _get_engine_sem() -> asyncio.Semaphore:
-    global _engine_sem
-    if _engine_sem is None:
-        _engine_sem = asyncio.Semaphore(_ENGINE_MAX_CONCURRENCY)
-    return _engine_sem
-
-
 def _get_engine_session() -> aiohttp.ClientSession:
+    """
+    One shared aiohttp session for all engine requests.
+
+    Connector limits are set generously above the pool semaphore caps so the
+    TCP layer never becomes the bottleneck — the engine semaphores are the only
+    back-pressure point.  ttl_dns_cache keeps DNS lookups from adding latency
+    on every request to the 16 Heroku endpoints.
+    """
     global _engine_session
     if _engine_session is None or _engine_session.closed:
+        # Allow more TCP sockets than the semaphore cap so aiohttp can pipeline
+        # keepalive connections without blocking on socket acquisition.
+        tcp_total    = max(_ENGINE_MAX_CONCURRENCY * 2, 512)
+        tcp_per_host = max(_ENGINE_ENDPOINT_CONCURRENCY * 2, 64)
         _engine_session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(
-                limit=_ENGINE_MAX_CONCURRENCY,
-                # The pool semaphores are the primary cap; this is a second
-                # guard at the socket layer so one host cannot exceed its 200.
-                limit_per_host=_ENGINE_ENDPOINT_CONCURRENCY,
+                limit=tcp_total,
+                limit_per_host=tcp_per_host,
                 ttl_dns_cache=300,
+                keepalive_timeout=30,
                 enable_cleanup_closed=True,
+                force_close=False,
             ),
-            timeout=aiohttp.ClientTimeout(total=None),  # per-request below
+            timeout=aiohttp.ClientTimeout(total=None),  # per-request timeouts below
             trust_env=False,
         )
     return _engine_session
@@ -2226,41 +2230,35 @@ def _get_engine_session() -> aiohttp.ClientSession:
 async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
                                 timeout: float, queue_timeout: float,
                                 run_stats: dict | None = None) -> dict:
-    """Async GET against the least-loaded healthy engine in the pool.
-
-    Being async matters: a timed-out checkout is actually cancelled, so the
-    worker can retry on a fresh proxy instead of leaving a thread (and a gate
-    slot) stuck for minutes. The pool picks by in-flight count, so retries and
-    new cards move away from a slow or parked host.
     """
+    Async GET against the best available engine in the pool.
+
+    The pool's pick() atomically reserves an inflight slot before returning, so
+    the caller is always counted from the moment of selection — no TOCTOU race.
+    A single per-endpoint semaphore is the only back-pressure gate (no global
+    semaphore: a second lock would create deadlocks under saturation).
+    """
+    # pick() already bumped endpoint.inflight — release() must be called in finally.
     endpoint = SHOPIFY_ENGINES.pick()
     url = f"{endpoint.url}?{_url_parse.quote(card, safe='')}"
     if proxy_raw:
         url += "&proxy=" + _url_parse.quote(proxy_raw.strip(), safe="")
-    sem = _get_engine_sem()
-    endpoint_sem = SHOPIFY_ENGINES.semaphore(endpoint)
-    try:
-        await asyncio.wait_for(endpoint_sem.acquire(), timeout=queue_timeout)
-    except asyncio.TimeoutError as exc:
-        raise HeavyQueueTimeout(
-            f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
-        ) from exc
-    try:
-        await asyncio.wait_for(sem.acquire(), timeout=queue_timeout)
-    except asyncio.TimeoutError as exc:
-        endpoint_sem.release()
-        raise HeavyQueueTimeout(
-            f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
-        ) from exc
 
-    request_started = time.perf_counter()
+    sem_acquired = False
+    request_started: float = 0.0
     latency_ms: int | None = None
     try:
+        # Wait for a semaphore slot on this specific endpoint.
+        # acquire() will call release() on the inflight counter if it times out.
+        await SHOPIFY_ENGINES.acquire(endpoint, queue_timeout=queue_timeout)
+        sem_acquired = True
+
         if run_stats is not None:
             run_stats["inflight"] = run_stats.get("inflight", 0) + 1
             if run_stats["inflight"] > run_stats.get("peak", 0):
                 run_stats["peak"] = run_stats["inflight"]
-        endpoint.inflight += 1
+
+        request_started = time.perf_counter()
         session = _get_engine_session()
         req_timeout = aiohttp.ClientTimeout(
             total=timeout, connect=min(20.0, timeout))
@@ -2273,8 +2271,15 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
             body = await resp.text()
             http_status = resp.status
             latency_ms = int((time.perf_counter() - request_started) * 1000)
-    except asyncio.TimeoutError:
-        SHOPIFY_ENGINES.note_failure(endpoint, "request timeout")
+
+    except asyncio.TimeoutError as exc:
+        if sem_acquired:
+            SHOPIFY_ENGINES.note_failure(endpoint, "request timeout")
+        else:
+            # acquire() already released the inflight slot on timeout.
+            raise HeavyQueueTimeout(
+                f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
+            ) from exc
         raise
     except (aiohttp.ClientError, OSError) as e:
         SHOPIFY_ENGINES.note_failure(endpoint, f"transport: {e}")
@@ -2284,9 +2289,10 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
     finally:
         if run_stats is not None:
             run_stats["inflight"] = max(0, run_stats.get("inflight", 1) - 1)
-        endpoint.inflight = max(0, endpoint.inflight - 1)
-        sem.release()
-        endpoint_sem.release()
+        if sem_acquired:
+            SHOPIFY_ENGINES.release_sem(endpoint)
+        # Always release the inflight slot reserved by pick().
+        SHOPIFY_ENGINES.release(endpoint)
     result = _classify_shopify_payload(body, http_status, endpoint.url)
     code = str(result.get("statusCode") or "")
     if (code.startswith("HTTP_5") or code.startswith("HTTP_429")
