@@ -2229,17 +2229,22 @@ def _get_engine_session() -> aiohttp.ClientSession:
 
 async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
                                 timeout: float, queue_timeout: float,
-                                run_stats: dict | None = None) -> dict:
+                                run_stats: dict | None = None,
+                                _exclude: set | None = None) -> dict:
     """
     Async GET against the best available engine in the pool.
 
-    The pool's pick() atomically reserves an inflight slot before returning, so
-    the caller is always counted from the moment of selection — no TOCTOU race.
-    A single per-endpoint semaphore is the only back-pressure gate (no global
-    semaphore: a second lock would create deadlocks under saturation).
+    503 handling (Go engine design):
+      The Go engine returns 503 immediately when all 600 worker slots are full.
+      503 is NOT an error — it means "I'm at capacity, try someone else."
+      We skip this endpoint for this card only (via _exclude), never penalise
+      the failure counter, and return AT_CAPACITY so run_shopify_check re-routes.
+
+    Slot reservation:
+      pick() atomically bumps inflight before returning — no TOCTOU race.
+      One semaphore per endpoint is the only back-pressure point.
     """
-    # pick() already bumped endpoint.inflight — release() must be called in finally.
-    endpoint = SHOPIFY_ENGINES.pick()
+    endpoint = SHOPIFY_ENGINES.pick(exclude=_exclude)
     url = f"{endpoint.url}?{_url_parse.quote(card, safe='')}"
     if proxy_raw:
         url += "&proxy=" + _url_parse.quote(proxy_raw.strip(), safe="")
@@ -2248,8 +2253,6 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
     request_started: float = 0.0
     latency_ms: int | None = None
     try:
-        # Wait for a semaphore slot on this specific endpoint.
-        # acquire() will call release() on the inflight counter if it times out.
         await SHOPIFY_ENGINES.acquire(endpoint, queue_timeout=queue_timeout)
         sem_acquired = True
 
@@ -2276,7 +2279,6 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
         if sem_acquired:
             SHOPIFY_ENGINES.note_failure(endpoint, "request timeout")
         else:
-            # acquire() already released the inflight slot on timeout.
             raise HeavyQueueTimeout(
                 f"sh queue is busy (no engine slot in {queue_timeout:g}s)"
             ) from exc
@@ -2291,8 +2293,15 @@ async def _shopify_remote_check(card: str, proxy_raw: str | None, *,
             run_stats["inflight"] = max(0, run_stats.get("inflight", 1) - 1)
         if sem_acquired:
             SHOPIFY_ENGINES.release_sem(endpoint)
-        # Always release the inflight slot reserved by pick().
         SHOPIFY_ENGINES.release(endpoint)
+
+    # 503 = Go engine at capacity / no sites loaded.
+    # Do NOT call note_failure() — this is a routing signal, not a real error.
+    # Return AT_CAPACITY sentinel so the caller can re-pick a different endpoint.
+    if SHOPIFY_ENGINES.is_503(body, http_status):
+        logger.debug("Engine %s 503 (at capacity) → re-routing card", endpoint.name)
+        return {"_at_capacity": True, "_endpoint_url": endpoint.url}
+
     result = _classify_shopify_payload(body, http_status, endpoint.url)
     code = str(result.get("statusCode") or "")
     if (code.startswith("HTTP_5") or code.startswith("HTTP_429")
@@ -2329,6 +2338,9 @@ async def run_shopify_check(card: str, user_id: int,
     deadline = t0 + max(5.0, _SH_TOTAL_TIMEOUT - 5.0)
     data = None
     max_retries = _SH_MAX_ATTEMPTS
+    # Track which endpoints returned 503 (at capacity) for this card so
+    # _shopify_remote_check can exclude them when re-picking.
+    capacity_skip: set[str] = set()
     for attempt in range(max_retries):
         remaining = deadline - time.perf_counter()
         if remaining <= 1.0:
@@ -2346,7 +2358,15 @@ async def run_shopify_check(card: str, user_id: int,
                 timeout=min(attempt_budget, _SH_HTTP_TIMEOUT),
                 queue_timeout=queue_budget,
                 run_stats=run_stats,
+                _exclude=capacity_skip if capacity_skip else None,
             )
+            # 503 = engine at capacity — re-route immediately, no penalty.
+            if isinstance(data, dict) and data.get("_at_capacity"):
+                ep_url = data.get("_endpoint_url", "")
+                if ep_url:
+                    capacity_skip.add(ep_url)
+                # Don't count this as an attempt — the card never reached Go.
+                continue
         except HeavyQueueTimeout as e:
             # The check never reached the engine - retrying would only add more
             # pressure to an already saturated queue.
@@ -6555,6 +6575,15 @@ async def _on_startup(_dp):
         "Shopify engine pool: %d hosts x %d slots (global cap %d): %s",
         len(SHOPIFY_ENGINE_URLS), _ENGINE_ENDPOINT_CONCURRENCY,
         _ENGINE_MAX_CONCURRENCY, ", ".join(SHOPIFY_ENGINE_URLS),
+    )
+    # Start live /health polling for all 16 engine endpoints.
+    # This gives pick() real server-side workers_busy/workers_cap data so
+    # scoring uses actual load rather than local inflight estimates.
+    SHOPIFY_ENGINES.start_health_polling(_get_engine_session)
+    logger.info(
+        "Engine health polling started: %d endpoints, %.0fs interval",
+        len(SHOPIFY_ENGINES.endpoints),
+        __import__("loadbalancer.engine_pool", fromlist=["HEALTH_POLL_INTERVAL"]).HEALTH_POLL_INTERVAL,
     )
     # Scheduled pinned DB backup (2h cycle) — only when a target group is set.
     if _DB_EXPORT_GROUP_ID:
