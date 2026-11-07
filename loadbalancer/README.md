@@ -77,7 +77,6 @@ one user on one worker, so all of that behaves exactly as it does today.
 | `docker-compose.yml` | Redis + bootstrap + ingress + 4 workers + Caddy |
 | `Caddyfile` | TLS termination and automatic certificates |
 | `scripts/set_webhook.py` | set / inspect / delete the Telegram webhook |
-| `tests/` | routing, ingress, standalone and JSON-state unit tests |
 
 No handler in `main.py` or `database.py` was modified. The worker imports the
 existing `bot` and `dp`, installs the same thread pools via `_on_startup`, and
@@ -451,12 +450,11 @@ do the balancing itself.
 
 ```bash
 python -m compileall -q main.py database.py loadbalancer
-python -m unittest discover -s loadbalancer/tests -t .
 ```
 
-The routing tests do not need Redis, a bot token or aiogram. A full local stack
-needs MySQL; without it, set `LB_REQUIRE_MYSQL=0` and run exactly one worker
-(the local JSON fallback is not safe for multiple processes).
+A full local stack needs MySQL; without it, set `LB_REQUIRE_MYSQL=0` and run
+exactly one worker (the local JSON fallback is not safe for multiple
+processes).
 
 ### Requirements
 

@@ -14,11 +14,12 @@ RUN pip install --no-cache-dir \
         -r requirements.txt \
         -r loadbalancer/requirements-lb.txt
 
-# Runtime files only. Do not `COPY . .`: loadbalancer/.env and tests must not
+# Runtime files only. Do not `COPY . .`: loadbalancer/.env must not
 # end up in the image.
 COPY main.py database.py settings.json orders.json ./
 COPY loadbalancer/__init__.py ./loadbalancer/__init__.py
 COPY loadbalancer/engine_pool.py ./loadbalancer/engine_pool.py
+COPY loadbalancer/error_taxonomy.py ./loadbalancer/error_taxonomy.py
 COPY loadbalancer/lb ./loadbalancer/lb
 COPY loadbalancer/scripts ./loadbalancer/scripts
 

@@ -3,12 +3,9 @@
 
 __pycache__/
 *.pyc
-.pytest_cache/
-pytest-cache-files-*/
 .git/
 .gitignore
 .env
-loadbalancer/tests/
 
 # Reference / non-runtime trees
 docs/

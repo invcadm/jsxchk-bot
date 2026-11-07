@@ -2,26 +2,38 @@
 Professional circuit-breaker load balancer for the Shopify Go engine pool.
 
 Design notes (informed by reading the Go engine source + node_client.py)
-───────────────────────────────────────────────────────────────────────────
+──────────────────────────────────────────────────────────────────────────
 Go engine behaviour
   • maxWorkers = 600 per dyno.  Non-blocking acquire: full → 503 immediately.
   • /health returns {"workers_busy": N, "workers_cap": 600, "sites": S}.
   • Internal card deadline = 50 s; response always arrives before the caller's
-    90 s timeout.  503 / "No sites loaded" are routing signals, not failures.
+    timeout.  503 / "No sites loaded" are routing signals, not failures.
 
 Load-balancer design
   • /health is polled every 3 s per endpoint (staggered start).  Fresh health
     data (<30 s old) is used for scoring; local inflight is the fallback.
+  • Selection is power-of-2-choices: sample two healthy endpoints at random,
+    serve from the lower-loaded one. Sampling breaks the thundering herd that
+    pure min-score picking creates when every worker scores the pool at once.
   • Scoring (lower = better):
         server_util   = workers_busy / workers_cap   (or inflight/limit stale)
         latency_pen   = ewma_ms / LATENCY_BASELINE_MS
         failure_pen   = consecutive_failures * FAILURE_SCORE_PENALTY
+        throttle_pen  = rate-limit throttle (0..1, decays on success)
+        queue_pen     = queued / limit
         score         = server_util + latency_pen + failure_pen
-        + tiny jitter (prevents thundering-herd on identical scores)
+                      + throttle_pen + queue_pen + jitter
+  • Endpoints with fresh health and `sites == 0` are skipped while any
+    endpoint with sites remains — a dyno with no sites can only 503.
   • Circuit states: CLOSED → OPEN (cooldown) → HALF_OPEN (probe) → CLOSED.
     503 = at-capacity signal: skip this endpoint for THIS card, zero cooldown.
+  • 429 shrinks the endpoint's effective share (throttle) instead of counting
+    as a hard failure: the host is alive, it is just telling us to slow down.
   • Cooldown is exponential with ±20 % jitter; cap = 10× base cooldown.
-  • pick() atomically bumps inflight before returning (no TOCTOU race).
+  • inflight is reserved only AFTER the semaphore is acquired, so queued
+    waiters do not inflate load scores. Callers must release only when
+    acquire() succeeded — release() is a no-op-safe decrement (clamped at 0)
+    but releasing after a failed acquire would steal another caller's slot.
   • Only one semaphore per endpoint — no global sem (avoids deadlock).
 """
 
@@ -46,6 +58,8 @@ FAILURE_SCORE_PENALTY: float = 0.08   # score bump per consecutive failure
 HEALTH_POLL_INTERVAL: float = 3.0     # seconds between /health polls
 HEALTH_STALE_AFTER:   float = 30.0    # seconds before health data is too old
 HEALTH_PROBE_TIMEOUT: float = 8.0     # /health request timeout (seconds)
+POWER_OF_N:           int   = 2       # candidates sampled per pick
+SCORE_JITTER:         float = 0.02    # spread simultaneous picks
 
 
 class CircuitState(enum.Enum):
@@ -59,19 +73,21 @@ class EngineEndpoint:
 
     __slots__ = (
         "url", "name", "index", "limit",
-        # local concurrency tracking
-        "inflight",
+        # local concurrency tracking (inflight = holding semaphore + HTTP)
+        "inflight", "queued",
         # server-side capacity from /health (authoritative when fresh)
         "workers_busy", "workers_cap", "health_ts", "sites",
         # lifetime counters
-        "requests", "errors", "successes",
+        "requests", "errors", "successes", "http503s", "rate_limited",
         # circuit breaker
         "consecutive_failures", "state",
         "cooldown_until", "cooldown_backoff",
         "_probe_lock", "_sem",
+        # rate-limit throttle: 0 = full speed, 1 = fully sidestepped
+        "_rl_until", "_throttle",
         # observability
         "last_error", "last_success_ts", "last_failure_ts",
-        "last_latency_ms", "latency_ewma_ms",
+        "last_latency_ms", "latency_ewma_ms", "queue_wait_ewma_ms",
     )
 
     def __init__(self, url: str, limit: int, index: int) -> None:
@@ -81,6 +97,7 @@ class EngineEndpoint:
         self.limit = max(1, int(limit))
 
         self.inflight = 0
+        self.queued = 0
 
         # Server-side health (populated by the health loop)
         self.workers_busy = 0
@@ -91,6 +108,8 @@ class EngineEndpoint:
         self.requests            = 0
         self.errors              = 0
         self.successes           = 0
+        self.http503s            = 0
+        self.rate_limited        = 0
         self.consecutive_failures = 0
 
         self.state            = CircuitState.CLOSED
@@ -99,11 +118,15 @@ class EngineEndpoint:
         self._probe_lock      = False
         self._sem: asyncio.Semaphore | None = None
 
+        self._rl_until = 0.0
+        self._throttle = 0.0
+
         self.last_error      = ""
         self.last_success_ts = 0.0
         self.last_failure_ts = 0.0
         self.last_latency_ms = 0
         self.latency_ewma_ms = 0.0
+        self.queue_wait_ewma_ms = 0.0
 
     # ── semaphore ─────────────────────────────────────────────────────────────
     @property
@@ -124,14 +147,16 @@ class EngineEndpoint:
         cap = max(self.workers_cap, 1)
         if now - self.health_ts < HEALTH_STALE_AFTER:
             return min(self.workers_busy / cap, 1.0)
-        return min(self.inflight / max(self.limit, 1), 1.0)
+        return min((self.inflight + self.queued) / max(self.limit, 1), 1.0)
 
     @property
     def score(self) -> float:
         base  = self.server_load
         base += self.latency_ewma_ms / LATENCY_BASELINE_MS if self.latency_ewma_ms > 0 else 0.0
         base += min(self.consecutive_failures * FAILURE_SCORE_PENALTY, 0.5)
-        base += random.uniform(0.0, 0.005)   # tiny jitter
+        base += self._throttle * 1.0
+        base += min(self.queued / max(self.limit, 1), 1.0) * 0.3
+        base += random.uniform(0.0, SCORE_JITTER)
         return base
 
     @property
@@ -142,9 +167,17 @@ class EngineEndpoint:
         t = time.monotonic() if now is None else now
         return max(0.0, self.cooldown_until - t)
 
+    def rate_limited_remaining(self, now: float | None = None) -> float:
+        t = time.monotonic() if now is None else now
+        return max(0.0, self._rl_until - t)
+
+    def health_fresh(self, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        return (t - self.health_ts) < HEALTH_STALE_AFTER and self.health_ts > 0
+
     # ── slot management ───────────────────────────────────────────────────────
     def reserve(self) -> None:
-        """Atomically claim an inflight slot. Called by pick() before returning."""
+        """Claim an inflight slot. Only acquire() calls this, after sem success."""
         self.inflight += 1
         self.requests += 1
 
@@ -159,6 +192,9 @@ class EngineEndpoint:
         self.state                = CircuitState.CLOSED
         self.cooldown_until       = 0.0
         self._probe_lock          = False
+        # 429 backoff heals on success too — a host that just served work is
+        # not the one we should keep dodging.
+        self._throttle            = max(0.0, self._throttle - 0.5)
         self.successes           += 1
         self.last_success_ts      = now
         if latency_ms is not None:
@@ -198,6 +234,25 @@ class EngineEndpoint:
         )
         return True
 
+    def record_rate_limited(self, retry_after: float | None = None,
+                            reason: str = "429") -> None:
+        """429: host is alive but asking us to slow down.
+
+        Not a circuit-breaker failure — instead raise the throttle so the
+        next picks route elsewhere until the host recovers.
+        """
+        now = time.monotonic()
+        wait = max(1.0, float(retry_after or 0.0))
+        self.rate_limited += 1
+        self._throttle = min(1.0, self._throttle + 0.5)
+        self._rl_until = max(self._rl_until, now + wait)
+        self.last_error = f"rate limited ({reason})"[:200]
+        self.last_failure_ts = now
+
+    def record_capacity(self) -> None:
+        """503 at-capacity: routing signal only, no failure accounting."""
+        self.http503s += 1
+
     def update_health(self, workers_busy: int, workers_cap: int,
                       sites: int) -> None:
         """Called by the health-poll loop with fresh /health data."""
@@ -221,9 +276,10 @@ class ShopifyEnginePool:
 
     Call flow
     ─────────
-        endpoint = pool.pick()
+        endpoint = pool.pick(exclude=...)
         try:
             await pool.acquire(endpoint, queue_timeout=...)
+            # acquire() reserves the inflight slot on success
             # ... make HTTP request ...
             pool.note_success(endpoint, latency_ms=ms)
         except CapacityError:
@@ -232,8 +288,9 @@ class ShopifyEnginePool:
         except ...:
             pool.note_failure(endpoint, "reason")
         finally:
-            pool.release_sem(endpoint)   # if acquire succeeded
-            pool.release(endpoint)       # always
+            if acquired_ok:
+                pool.release_sem(endpoint)
+                pool.release(endpoint)   # only after a successful acquire
     """
 
     # Sentinel returned instead of raising when a 503 is detected inside
@@ -281,14 +338,36 @@ class ShopifyEnginePool:
     def urls(self) -> list[str]:
         return [ep.url for ep in self.endpoints]
 
+    def _healthy(self, pool: list[EngineEndpoint], now: float) -> list[EngineEndpoint]:
+        live = [
+            ep for ep in pool
+            if ep.state == CircuitState.CLOSED and now >= ep.cooldown_until
+        ]
+        if not live:
+            return live
+        # A dyno that reports no sites can only 503. Skip it while any
+        # endpoint with sites (or unknown freshness) remains.
+        with_sites = [
+            ep for ep in live
+            if not (ep.health_fresh(now) and ep.sites == 0)
+        ]
+        if with_sites:
+            live = with_sites
+        # Freshly 429'd hosts: dodge while the window is open.
+        not_rl = [ep for ep in live if now >= ep._rl_until]
+        if not_rl:
+            live = not_rl
+        return live
+
     def pick(self, exclude: set[str] | None = None) -> EngineEndpoint:
         """
-        Select the best endpoint and atomically reserve an inflight slot.
+        Select the best endpoint WITHOUT reserving a slot.
 
         `exclude` lets the caller blacklist endpoints that returned 503
         for this specific card so the same overloaded engine isn't retried.
 
-        Calling code MUST call pool.release(endpoint) in a finally block.
+        Slot reservation happens in acquire() on success, so callers must
+        release() ONLY after acquire() succeeded.
         """
         now   = time.monotonic()
         count = len(self.endpoints)
@@ -308,16 +387,21 @@ class ShopifyEnginePool:
             if not (exclude and ep.url in exclude)
         ] or list(self.endpoints)
 
-        live = [
-            ep for ep in pool
-            if ep.state == CircuitState.CLOSED and now >= ep.cooldown_until
-        ]
+        live = self._healthy(pool, now)
 
         if live:
+            if len(live) > POWER_OF_N:
+                # Power-of-2-choices: two random candidates, lower score wins.
+                # Spreads load without every worker stampeding the same host.
+                cands = random.sample(live, POWER_OF_N)
+            else:
+                cands = live
             endpoint = min(
-                live,
-                key=lambda ep: (round(ep.score, 3),
-                                (ep.index - start) % count),
+                cands,
+                key=lambda ep: (
+                    ep.score,
+                    (ep.index - start) % count,
+                ),
             )
         else:
             half = [ep for ep in pool if ep.state == CircuitState.HALF_OPEN]
@@ -330,24 +414,34 @@ class ShopifyEnginePool:
                 )
 
         self._cursor = (endpoint.index + 1) % count
-        endpoint.reserve()
         return endpoint
 
     async def acquire(
         self, endpoint: EngineEndpoint, *, queue_timeout: float
     ) -> None:
         """
-        Wait for an endpoint semaphore slot.  This is the ONLY back-pressure gate.
-        On timeout, the inflight slot reserved by pick() is released automatically.
+        Wait for an endpoint semaphore slot, then reserve inflight.
+
+        This is the ONLY back-pressure gate. Reserve happens here (not in
+        pick) so queued waiters are not counted as live load.
+        On timeout nothing is reserved: the caller must NOT release.
         """
+        endpoint.queued += 1
+        t0 = time.perf_counter()
         try:
             await asyncio.wait_for(endpoint.sem.acquire(), timeout=queue_timeout)
-        except asyncio.TimeoutError as exc:
-            endpoint.release()   # undo the pick() reservation
-            raise asyncio.TimeoutError(
-                f"engine queue full — no slot on {endpoint.name} "
-                f"within {queue_timeout:g}s"
-            ) from exc
+        except BaseException:
+            endpoint.queued = max(0, endpoint.queued - 1)
+            raise
+        endpoint.queued = max(0, endpoint.queued - 1)
+        wait_ms = max(0, int((time.perf_counter() - t0) * 1000))
+        if endpoint.queue_wait_ewma_ms <= 0:
+            endpoint.queue_wait_ewma_ms = float(wait_ms)
+        else:
+            endpoint.queue_wait_ewma_ms = (
+                endpoint.queue_wait_ewma_ms * 0.8 + wait_ms * 0.2
+            )
+        endpoint.reserve()
 
     def release_sem(self, endpoint: EngineEndpoint) -> None:
         try:
@@ -368,12 +462,25 @@ class ShopifyEnginePool:
             reason, self.cooldown, self.failure_threshold
         )
 
+    def note_rate_limited(
+        self, endpoint: EngineEndpoint, retry_after: float | None = None,
+        reason: str = "429",
+    ) -> None:
+        endpoint.record_rate_limited(retry_after, reason)
+
+    def note_capacity(self, endpoint: EngineEndpoint) -> None:
+        endpoint.record_capacity()
+
     def is_503(self, body: str, http_status: int) -> bool:
         """
         True when the Go engine returned 503 (at capacity / no sites loaded).
         503 is a routing signal — caller should re-pick, NOT call note_failure().
         """
-        return http_status == 503
+        if http_status == 503:
+            return True
+        # Some engines return 200 with an error body; empty sites is also a
+        # routing signal, not a failure. Body sniff is conservative.
+        return "no sites loaded" in (body or "").lower()
 
     # ── health polling ────────────────────────────────────────────────────────
 
@@ -475,6 +582,7 @@ class ShopifyEnginePool:
                 "state":        ep.state.value,
                 "limit":        ep.limit,
                 "inflight":     ep.inflight,
+                "queued":       ep.queued,
                 "workers_busy": ep.workers_busy,
                 "workers_cap":  ep.workers_cap,
                 "health_age_s": round(now - ep.health_ts, 1) if ep.health_ts else None,
@@ -485,9 +593,14 @@ class ShopifyEnginePool:
                 "requests":     ep.requests,
                 "errors":       ep.errors,
                 "successes":    ep.successes,
+                "http503s":     ep.http503s,
+                "rate_limited": ep.rate_limited,
+                "throttle":     round(ep._throttle, 3),
+                "rl_s":         round(ep.rate_limited_remaining(now), 1),
                 "failures":     ep.consecutive_failures,
                 "cooldown_s":   round(ep.cooldown_remaining(now), 1),
                 "latency_ms":   round(ep.latency_ewma_ms, 1),
+                "queue_ms":     round(ep.queue_wait_ewma_ms, 1),
                 "last_error":   ep.last_error,
             })
         return rows
@@ -495,18 +608,26 @@ class ShopifyEnginePool:
     def summary(self) -> dict:
         now             = time.monotonic()
         total_inflight  = sum(ep.inflight for ep in self.endpoints)
+        total_queued    = sum(ep.queued for ep in self.endpoints)
         total_cap       = sum(ep.workers_cap for ep in self.endpoints)
         server_busy     = sum(ep.workers_busy for ep in self.endpoints)
+        loads = [ep.server_load for ep in self.endpoints]
+        mean_load = sum(loads) / max(len(loads), 1)
+        variance = sum((x - mean_load) ** 2 for x in loads) / max(len(loads), 1)
         return {
             "endpoints":          len(self.endpoints),
             "per_endpoint_limit": self.per_endpoint_limit,
             "total_limit":        self.total_limit,
             "inflight_local":     total_inflight,
+            "queued":             total_queued,
             "inflight_server":    server_busy,
             "total_capacity":     total_cap,
             "utilisation":        round(server_busy / max(total_cap, 1), 3),
+            "load_stddev":        round(variance ** 0.5, 3),
             "requests":           sum(ep.requests  for ep in self.endpoints),
             "errors":             sum(ep.errors    for ep in self.endpoints),
+            "http503s":           sum(ep.http503s  for ep in self.endpoints),
+            "rate_limited":       sum(ep.rate_limited for ep in self.endpoints),
             "cooling":            sum(
                 1 for ep in self.endpoints if now < ep.cooldown_until),
             "open":               sum(

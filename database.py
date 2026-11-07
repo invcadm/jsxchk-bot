@@ -53,7 +53,7 @@ MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")  # credential: set via env, no 
 MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "railway")
 # Legacy single-DSN config. When set it wins over the discrete MYSQL_* vars so
 # an old deploy keeps working unchanged.
-MYSQL_URL = os.getenv("MYSQL_URL", "")
+MYSQL_URL = os.getenv("MYSQL_URL") or os.getenv("JAWSDB_URL", "")  # JawsDB (Heroku) sets JAWSDB_URL
 
 KEY_PREFIX = "XD-"
 # Format: XD-xxxx-xxxx (two groups of 4 random uppercase/digit chars).
@@ -308,6 +308,15 @@ def init_db():
             proxy VARCHAR(256) NOT NULL,
             UNIQUE KEY uq_user_proxy (user_id, proxy),
             INDEX idx_user_id (user_id)
+        )
+        """
+    )
+    _exec(
+        """
+        CREATE TABLE IF NOT EXISTS sk_keys (
+            user_id BIGINT PRIMARY KEY,
+            sk VARCHAR(512) NOT NULL,
+            amount VARCHAR(16) NOT NULL DEFAULT '1.0'
         )
         """
     )
@@ -829,6 +838,27 @@ def db_remove_user_proxy(user_id: int, proxy: str | None = None):
             (user_id, proxy),
         )
     _user_proxy_cache.pop(int(user_id), None)
+
+
+# ---------------------------------------------------------------------------
+# Sk Charge keys (one per user — a new key replaces the old one)
+# ---------------------------------------------------------------------------
+
+def db_get_user_sk(user_id: int) -> dict | None:
+    """Return {"sk": str, "amount": str} for the user, or None if unset."""
+    return _exec(
+        "SELECT sk, amount FROM sk_keys WHERE user_id = %s", (int(user_id),),
+        fetch="one",
+    )
+
+
+def db_set_user_sk(user_id: int, sk: str, amount: str) -> None:
+    """Upsert the user's single sk key; a new sk overwrites the old one."""
+    _exec(
+        "INSERT INTO sk_keys (user_id, sk, amount) VALUES (%s, %s, %s) "
+        "ON DUPLICATE KEY UPDATE sk = %s, amount = %s",
+        (int(user_id), sk, amount, sk, amount),
+    )
 
 
 # ---------------------------------------------------------------------------
