@@ -874,7 +874,7 @@ def ui_note(text: str) -> str:
 _NO_PLAN_MSG = (
     f"{ui_head('𝗔𝗰𝗰𝗲𝘀𝘀 𝗗𝗲𝗻𝗶𝗲𝗱', E_ALERT)}\n\n"
     f'<b>You do not have an active plan buy a plan from bot or contact '
-    f'<a href="https://t.me/mod_by_kamal">Ｋａｍａｌ</a> {E_SKULL}</b>'
+    f'<a href="https://t.me/tryroot">𝘅</a> {E_SKULL}</b>'
 )
 
 async def _require_plan(message: types.Message) -> bool:
@@ -941,7 +941,7 @@ async def _gate_allowed(message: types.Message, gate: str) -> bool:
     await message.reply(
         f"{ui_head('𝗚𝗔𝗧𝗘 𝗟𝗢𝗖𝗞𝗘𝗗', E_CAPTCHA)}\n\n"
         f"{ui_note('This gate requires a higher plan than')} <b>{plan_name}</b>\n"
-        f"{ui_note('Upgrade from @KamalXD_Bot')}",
+        f"{ui_note('Upgrade from @NullPiebot')}",
         parse_mode="HTML",
     )
     return False
@@ -1145,7 +1145,7 @@ def _build_welcome_text(first_name: str, user_id: int, username: str | None = No
         user_link = f'<a href="https://t.me/{html.escape(username)}">{html.escape(first_name)}</a>'
     else:
         user_link = f'<a href="tg://user?id={user_id}">{html.escape(first_name)}</a>'
-    dev_link = '<a href="https://t.me/mod_by_kamal">Ｋａｍａｌ</a>'
+    dev_link = '<a href="https://t.me/tryroot">𝘅</a>'
     status_val = f"𝗢𝗡  {E_LIGHTNING}" if bot_on else f"𝗢𝗙𝗙  {E_DOT_OFF}"
     body = (
         f"𝗪𝗲𝗹𝗰𝗼𝗺𝗲 {user_link} 𝘁𝗼 𝗫 𝗗 {E_DRAGON}\n\n"
@@ -3601,7 +3601,7 @@ async def msh_handler(message: types.Message):
                 + "\n" + "\n".join(lines)
             )
             bio = io.BytesIO(body.encode("utf-8", errors="ignore"))
-            bio.name = f"@KamalXD_Bot_{fname}.txt"
+            bio.name = f"@NullPiebot_{fname}.txt"
             caption = (
                 f"{ui_head(title, icon)}\n\n"
                 f"<b>{_sb(count_label)}</b> : <code>{len(lines)}</code>"
@@ -3691,6 +3691,15 @@ _SK_ERROR_HINTS = (
     "unexpected_error", "extraction failed", "pk extraction", "internal",
     "exception", "traceback", "server error",
 )
+# The charge engine leaks its own Python parser/transport errors into the
+# message when a proxy returns a garbled/double body (e.g. "Session error:
+# Extra data: line 1 column …", "Expecting value"). These are engine-side, not
+# a card verdict — bucket as a retryable ERROR with a clean message.
+_SK_ENGINE_NOISE = (
+    "session error", "extra data", "expecting value", "jsondecode",
+    "json.decoder", "unterminated string", "proxyerror", "proxy error",
+    "connection aborted", "connection reset", "max retries",
+)
 
 # The endpoint embeds its own emoji in messages (e.g. "… Purchase ❎"); strip a
 # trailing run of them so our own status icon is the only one shown.
@@ -3732,6 +3741,10 @@ def _sk_classify(body: str, http_status: int) -> tuple[str, str]:
 
     if not response:
         return "ERROR", (f"HTTP {http_status}" if http_status else "empty response")
+    # Engine leaked a parser/transport error (usually a bad proxy response) —
+    # not a decline. Show a clean, actionable message instead of its internals.
+    if any(h in low_all for h in _SK_ENGINE_NOISE):
+        return "ERROR", "Engine error (bad proxy response) — try another proxy / retry"
     # Engine-side errors (missing pk, internal) are not a card verdict; the
     # status label is allowed to signal these.
     if any(h in low_all for h in _SK_ERROR_HINTS):
@@ -4354,7 +4367,7 @@ async def sktxt_handler(message: types.Message):
             body = (f"Mass Sk Results\n{title}\nProcessed: {processed}/{total}\n"
                     f"Count: {len(lines)}\n" + note + "\n" + "\n".join(lines))
             bio = io.BytesIO(body.encode("utf-8", errors="ignore"))
-            bio.name = f"@KamalXD_Bot_{fname}.txt"
+            bio.name = f"@NullPiebot_{fname}.txt"
             try:
                 await message.reply_document(
                     types.InputFile(bio),
@@ -7164,7 +7177,7 @@ async def _send_file_result(
     caption_html: str,
     prefix: str = "result",
 ):
-    fname = f"@KamalXD_Bot_{prefix}.txt"
+    fname = f"@NullPiebot_{prefix}.txt"
     path = os.path.join(tempfile.gettempdir(), fname)
     try:
         with open(path, "w", encoding="utf-8") as f:
@@ -7288,7 +7301,7 @@ async def split_handler(message: types.Message):
                 ],
                 footer_label="𝗦𝗽𝗹𝗶𝘁 𝗯𝘆",
             )
-            fname = f"@KamalXD_Bot_part{idx}.txt"
+            fname = f"@NullPiebot_part{idx}.txt"
             path = os.path.join(tempfile.gettempdir(), fname)
             try:
                 with open(path, "w", encoding="utf-8") as f:
