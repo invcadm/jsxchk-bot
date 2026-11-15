@@ -6707,22 +6707,28 @@ async def proxy_handler(message: types.Message):
     )
 
 async def setproxy_handler(message: types.Message):
-    """/setproxy — one-shot add. Accepts host:port[:user:pass] and proxy URLs."""
+    """/setproxy — add proxies from inline text, or reply to a .txt file with it."""
     if not await _require_plan(message):
         return
     parts = (message.text or "").split(maxsplit=1)
-    if len(parts) < 2 or not parts[1].strip():
+    if len(parts) > 1 and parts[1].strip():
+        source = parts[1]
+    elif message.reply_to_message and message.reply_to_message.document:
+        source = await _read_reply_document_text(message)
+    else:
+        source = ""
+    if not source.strip():
         await message.reply(
             f'{ui_head("𝗦𝗘𝗧 𝗣𝗥𝗢𝗫𝗬", E_BOLT)}\n\n'
             f'{ui_cmd("host:port", "no auth")}\n'
             f'{ui_cmd("host:port:user:pass", "with auth")}\n'
             f'{ui_cmd("http://host:port:user:pass", "scheme + auth")}\n'
             f'{ui_cmd("http://user:pass@host:port", "URL auth")}\n\n'
-            f'{ui_note("One per line to add several at once")}',
+            f'{ui_note("One per line to add several, or reply to a .txt file with /setproxy")}',
             parse_mode="HTML",
         )
         return
-    await _add_proxies_bulk(message, parts[1])
+    await _add_proxies_bulk(message, source)
 
 def _parse_proxy_lines(text: str) -> list[str]:
     """Canonicalise every valid proxy line. Accepts all shapes in
