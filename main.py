@@ -294,6 +294,17 @@ def remove_user_proxy(user_id: int, proxy: str | None = None) -> bool:
     db_remove_user_proxy(user_id, proxy)
     return True
 
+# Redact any Telegram bot token before error text is shown to users or logged:
+# aiohttp/aiogram download errors embed the file URL (…/bot<TOKEN>/…), which
+# would otherwise leak the token when a large/too-big upload fails.
+_TG_TOKEN_RE = re.compile(r"(?:bot)?\d{6,12}:[A-Za-z0-9_-]{30,}")
+
+
+def _safe_err(e, limit: int = 300) -> str:
+    """str(e) with any bot token redacted and length-capped — safe for display."""
+    return _TG_TOKEN_RE.sub("***", str(e))[:limit]
+
+
 _PROXY_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.\-]*)://")
 
 
@@ -4189,7 +4200,7 @@ async def sk_handler(message: types.Message):
         except Exception as e:
             bin_task.cancel()
             await status_msg.edit_text(
-                f"{ui_head('𝗦𝗸 𝗖𝗵𝗮𝗿𝗴𝗲', E_FAIL)}\n\n{ui_kv('𝗘𝗿𝗿𝗼𝗿', str(e)[:200])}",
+                f"{ui_head('𝗦𝗸 𝗖𝗵𝗮𝗿𝗴𝗲', E_FAIL)}\n\n{ui_kv('𝗘𝗿𝗿𝗼𝗿', _safe_err(e, 200))}",
                 parse_mode="HTML",
             )
 
@@ -4549,7 +4560,7 @@ async def fb_callback(callback_query: types.CallbackQuery):
                 parse_mode="HTML",
             )
         except Exception as e:
-            await callback_query.answer(f"Post failed: {e}", show_alert=True)
+            await callback_query.answer(f"Post failed: {_safe_err(e, 150)}", show_alert=True)
             return
 
         try:
@@ -4798,7 +4809,7 @@ async def _exp_export(bot, chat_id: int, fid: int, limit: int | None) -> None:
         try:
             await status_msg.edit_text(
                 f"{ui_head('𝗦𝗧𝗘𝗔𝗟𝗘𝗥 𝗘𝗫𝗣𝗢𝗥𝗧', E_FAIL)}\n\n"
-                f"<code>{html.escape(str(e))}</code>",
+                f"<code>{html.escape(_safe_err(e))}</code>",
                 parse_mode="HTML",
             )
         except Exception:
@@ -6459,7 +6470,7 @@ async def export_handler(message: types.Message):
         await status.edit_text(
             f'{ui_head("𝗘𝗫𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
             f'{ui_note("Database dump aborted")}\n'
-            f'<code>{html.escape(str(e))}</code>',
+            f'<code>{html.escape(_safe_err(e))}</code>',
             parse_mode="HTML",
         )
         return
@@ -6526,7 +6537,7 @@ async def import_handler(message: types.Message):
         await message.reply(
             f'{ui_head("𝗜𝗠𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
             f'{ui_note("Unreadable file")}\n'
-            f'<code>{html.escape(str(e))}</code>',
+            f'<code>{html.escape(_safe_err(e))}</code>',
             parse_mode="HTML",
         )
         return
@@ -6553,7 +6564,7 @@ async def import_handler(message: types.Message):
         await status.edit_text(
             f'{ui_head("𝗜𝗠𝗣𝗢𝗥𝗧 𝗙𝗔𝗜𝗟𝗘𝗗", E_FAIL)}\n\n'
             f'{ui_note("Restore aborted")}\n'
-            f'<code>{html.escape(str(e))}</code>',
+            f'<code>{html.escape(_safe_err(e))}</code>',
             parse_mode="HTML",
         )
         return
@@ -6621,7 +6632,7 @@ async def _db_export_job() -> str | None:
     except Exception as e:
         logger.error("DB backup send failed: %s (%.1fs)", e,
                      time.perf_counter() - t0)
-        return f"send failed: {e}"
+        return f"send failed: {_safe_err(e, 150)}"
     finally:
         try:
             os.remove(path)
@@ -7107,8 +7118,12 @@ async def _download_reply_text(message: types.Message) -> str:
     reply = message.reply_to_message
     if not reply or not reply.document:
         return ""
-    fi = await message.bot.get_file(reply.document.file_id)
-    raw = await message.bot.download_file(fi.file_path)
+    try:
+        fi = await message.bot.get_file(reply.document.file_id)
+        raw = await message.bot.download_file(fi.file_path)
+    except Exception:
+        # Raw download errors embed …/bot<TOKEN>/… — never surface them.
+        raise ValueError("File too large to read (Telegram bot download limit is 20MB)")
     data = raw.read() if hasattr(raw, "read") else b""
     return data.decode("utf-8", errors="ignore")
 
@@ -7247,7 +7262,7 @@ async def clean_handler(message: types.Message):
     except Exception as e:
         await status.edit_text(
             f"{ui_head('𝗖𝗟𝗘𝗔𝗡', E_FAIL)}\n\n"
-            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(_safe_err(e))}</code>', mono=False)}",
             parse_mode="HTML",
         )
 
@@ -7323,7 +7338,7 @@ async def split_handler(message: types.Message):
     except Exception as e:
         await message.reply(
             f"{ui_head('𝗦𝗣𝗟𝗜𝗧', E_FAIL)}\n\n"
-            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(_safe_err(e))}</code>', mono=False)}",
             parse_mode="HTML",
         )
 
@@ -7389,7 +7404,7 @@ async def fbin_handler(message: types.Message):
     except Exception as e:
         await status.edit_text(
             f"{ui_head('𝗕𝗜𝗡 𝗙𝗜𝗟𝗧𝗘𝗥', E_FAIL)}\n\n"
-            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(_safe_err(e))}</code>', mono=False)}",
             parse_mode="HTML",
         )
 
@@ -7456,7 +7471,7 @@ async def _filter_by_bin_field(message: types.Message, label: str, field: str, q
     except Exception as e:
         await status.edit_text(
             f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥', E_FAIL)}\n\n"
-            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(_safe_err(e))}</code>', mono=False)}",
             parse_mode="HTML",
         )
 
@@ -7566,7 +7581,7 @@ async def feu_handler(message: types.Message):
     except Exception as e:
         await status.edit_text(
             f"{ui_head('𝗙𝗜𝗟𝗧𝗘𝗥 𝗘𝗨', E_FAIL)}\n\n"
-            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(str(e))}</code>', mono=False)}",
+            f"{ui_kv('𝗘𝗿𝗿𝗼𝗿', f'<code>{html.escape(_safe_err(e))}</code>', mono=False)}",
             parse_mode="HTML",
         )
 
