@@ -888,7 +888,16 @@ _NO_PLAN_MSG = (
     f'<a href="https://t.me/tryroot">𝘅</a> {E_SKULL}</b>'
 )
 
+# ── Free mode (/free on|off, owner-only) ──────────────────────────────────
+# DB-backed (bot_settings, same as admins/sys_proxies) so it survives a dyno
+# restart/redeploy — unlike the settings.json-backed bot_enabled toggle.
+# When on, every plan/gate check below passes for everyone.
+def _free_mode() -> bool:
+    return db_get_setting("free_mode") == "1"
+
 async def _require_plan(message: types.Message) -> bool:
+    if await asyncio.to_thread(_free_mode):
+        return True
     uid = message.from_user.id
     if await _is_staff(uid):
         return True
@@ -934,6 +943,8 @@ async def _gate_allowed(message: types.Message, gate: str) -> bool:
     Fails open on missing/legacy data so old plans and DB hiccups never lock
     paying users out. Staff always allowed (mirrors _require_plan).
     """
+    if await asyncio.to_thread(_free_mode):
+        return True
     uid = message.from_user.id
     if await _is_staff(uid):
         return True
@@ -5175,7 +5186,8 @@ async def callback_owner_panel(call: types.CallbackQuery):
         f'{ui_cmd("/usersp", "list premium users")}\n'
         f'{ui_cmd("/stats", "bot statistics")}\n'
         f'{ui_cmd("/broad [msg]", "broadcast")}\n'
-        f'{ui_cmd("/add_adm [uid]", "grant admin")}\n\n'
+        f'{ui_cmd("/add_adm [uid]", "grant admin")}\n'
+        f'{ui_cmd("/free on|off", "no-plan mode for everyone")}\n\n'
         f'{ui_section("𝗣𝗿𝗼𝘅𝘆", E_GEAR)}\n'
         f'{ui_cmd("/sys_proxy", "system proxy")}\n'
         f'{ui_cmd("/spoiler", "toggle spoiler")}'
@@ -5753,6 +5765,38 @@ async def add_adm_handler(message: types.Message):
         f'{ui_note(note)}',
         parse_mode="HTML",
     )
+
+async def free_handler(message: types.Message):
+    """`/free on|off` — owner-only. On: every gate/tool skips the plan check
+    for all users (no redeem key needed). Off: plans are enforced again."""
+    if not _is_owner(message.from_user.id):
+        return
+    args = (message.text or "").split()
+    arg = args[1].lower() if len(args) > 1 else ""
+    if arg not in ("on", "off"):
+        on = await asyncio.to_thread(_free_mode)
+        state = f"𝗢𝗡  {E_LIGHTNING}" if on else f"𝗢𝗙𝗙  {E_DOT_OFF}"
+        await message.reply(
+            f'{ui_head("𝗙𝗥𝗘𝗘 𝗠𝗢𝗗𝗘", E_DIAMOND)}\n\n'
+            f'{ui_kv("𝗦𝘁𝗮𝘁𝘂𝘀", state)}\n\n'
+            f'{ui_cmd("/free on", "no plan needed for anyone")}\n'
+            f'{ui_cmd("/free off", "enforce plans again")}',
+            parse_mode="HTML",
+        )
+        return
+    await asyncio.to_thread(db_set_setting, "free_mode", "1" if arg == "on" else "0")
+    if arg == "on":
+        await message.reply(
+            f'{ui_head("𝗙𝗥𝗘𝗘 𝗠𝗢𝗗𝗘 𝗢𝗡", E_LIGHTNING)}\n\n'
+            f'{ui_note("Every gate and tool is now open to everyone — no plan needed")}',
+            parse_mode="HTML",
+        )
+    else:
+        await message.reply(
+            f'{ui_head("𝗙𝗥𝗘𝗘 𝗠𝗢𝗗𝗘 𝗢𝗙𝗙", E_DOT_OFF)}\n\n'
+            f'{ui_note("Plans are enforced again")}',
+            parse_mode="HTML",
+        )
 
 async def gkey_handler(message: types.Message):
     if not await _is_staff(message.from_user.id):
@@ -7709,6 +7753,7 @@ dp.register_message_handler(setproxy_handler, commands=["setproxy"])
 dp.register_message_handler(chkproxy_handler, commands=["chkproxy"])
 dp.register_message_handler(rmproxy_handler, commands=["rmproxy"])
 dp.register_message_handler(add_adm_handler, commands=["add_adm", "rm_adm"])
+dp.register_message_handler(free_handler, commands=["free"])
 dp.register_message_handler(gkey_handler, commands=["gkey"])
 dp.register_message_handler(redeem_handler, commands=["redeem"])
 dp.register_message_handler(bal_handler, commands=["bal"])
