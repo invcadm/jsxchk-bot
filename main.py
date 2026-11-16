@@ -1148,7 +1148,7 @@ def _build_welcome_text(first_name: str, user_id: int, username: str | None = No
     dev_link = '<a href="https://t.me/tryroot">𝘅</a>'
     status_val = f"𝗢𝗡  {E_LIGHTNING}" if bot_on else f"𝗢𝗙𝗙  {E_DOT_OFF}"
     body = (
-        f"𝗪𝗲𝗹𝗰𝗼𝗺𝗲 {user_link} 𝘁𝗼 𝗫 𝗗 {E_DRAGON}\n\n"
+        f"𝗪𝗲𝗹𝗰𝗼𝗺𝗲 {user_link} 𝘁𝗼 𝗡𝘂𝗹𝗹 {E_DRAGON}\n\n"
         f"{WSEP}\n"
         f"𝗚𝗮𝘁𝗲𝘀 {E_GATES_D}\n"
         f" • 𝗦𝗵𝗼𝗽𝗶𝗳𝘆  • 𝗦𝘁𝗿𝗶𝗽𝗲 • 𝗕𝗿𝗮𝗶𝗻𝘁𝗿𝗲𝗲\n\n"

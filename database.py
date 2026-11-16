@@ -55,8 +55,8 @@ MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "railway")
 # an old deploy keeps working unchanged.
 MYSQL_URL = os.getenv("MYSQL_URL") or os.getenv("JAWSDB_URL", "")  # JawsDB (Heroku) sets JAWSDB_URL
 
-KEY_PREFIX = "XD-"
-# Format: XD-xxxx-xxxx (two groups of 4 random uppercase/digit chars).
+KEY_PREFIX = "Null-"
+# Format: Null-xxxx-xxxx (two groups of 4 random uppercase/digit chars).
 KEY_GROUP_LEN = 4
 KEY_GROUPS = 2
 KEY_RANDOM_LEN = KEY_GROUP_LEN * KEY_GROUPS
@@ -526,7 +526,7 @@ def set_plan_gate(plan_key: str, gate: str, enabled: bool) -> bool:
 
 
 def _make_key(plan_tag: str = "") -> str:
-    # The plan tag is deliberately not part of the key: format is XD-xxxx-xxxx.
+    # The plan tag is deliberately not part of the key: format is Null-xxxx-xxxx.
     # The parameter stays so generate_key's signature is unchanged.
     alphabet = string.ascii_uppercase + string.digits
     groups = [
