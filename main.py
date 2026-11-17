@@ -4693,8 +4693,7 @@ async def mst_handler(message: types.Message):
     async with lock:
         total = len(cards)
         status_msg = await message.reply(
-            f"{ui_head('𝗠𝗮𝘀𝘀 𝗦𝘁𝗿𝗶𝗽𝗲 𝗔𝘂𝘁𝗵', E_LOADING)}\n\n"
-            f"{ui_note(f'Setting up {_MST_POOL_SIZE} accounts...')}",
+            _head(0, total, 0, 0, 0, "-", "-", E_LOADING),
             parse_mode="HTML", reply_markup=stop_kb,
         )
 
@@ -4726,10 +4725,6 @@ async def mst_handler(message: types.Message):
         done = 0
         resp = ""
         icon = E_LOADING
-        await status_msg.edit_text(
-            _head(0, total, 0, 0, 0, "-", "-", E_LOADING),
-            parse_mode="HTML", reply_markup=stop_kb,
-        )
 
         # Cards run in batches the size of the account pool -- every card in
         # a batch checks concurrently through its own account, so a dead/
