@@ -281,8 +281,13 @@ def _create_payment_method(ident: dict, user_agent: str, cc_number: str,
     the WooCommerce session. Returns (payment_method_id, None) or
     (None, 'DECLINED: ...'/'Error: ...')."""
     full_name = f"{ident['first_name']} {ident['last_name']}"
-    pay_ua = (f'stripe.js%2F{STRIPE_JS_BUILD}%3B+stripe-js-v3%2F{STRIPE_JS_BUILD}'
-              '%3B+payment-element%3B+deferred-intent')
+    # Raw value, NOT pre-encoded: curl_cffi's data=dict url-encodes every
+    # value itself. A pre-encoded string here gets encoded a second time
+    # (%2F -> %252F, literal + -> %2B), so Stripe sees a mangled client
+    # signature instead of a real stripe.js one and declines with no
+    # reason -- this was the actual cause of "always declines".
+    pay_ua = (f'stripe.js/{STRIPE_JS_BUILD}; stripe-js-v3/{STRIPE_JS_BUILD}; '
+              'payment-element; deferred-intent')
     stripe_headers = {
         'accept': 'application/json', 'content-type': 'application/x-www-form-urlencoded',
         'origin': 'https://js.stripe.com', 'referer': 'https://js.stripe.com/',
