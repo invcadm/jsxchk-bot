@@ -4437,12 +4437,13 @@ def _st_hit(label: str) -> bool:
 
 def _st_clean_response(raw: str) -> str:
     """Strip the leading 'CC|MM|YY|CVC - ' prefix and redundant verdict prefix
-    (DECLINED/APPROVED), but KEEP a '[pm]'/'[confirm]' stage tag if present --
-    that's the one thing that tells apart two unrelated decline causes, so
-    it stays visible in the Response field instead of being stripped."""
+    (DECLINED/APPROVED), including an optional '[pm]'/'[confirm]' stage tag --
+    that tag was only needed to diagnose which stage a decline came from
+    (confirmed: [confirm], a proxy/session issue, not the tokenisation
+    code), so it's hidden from users again now."""
     if " - " in raw:
         raw = raw.split(" - ", 1)[1]
-    return re.sub(r"^(DECLINED|APPROVED):\s*", "", raw, flags=re.IGNORECASE)
+    return re.sub(r"^(DECLINED|APPROVED)(\s*\[\w+\])?:\s*", "", raw, flags=re.IGNORECASE)
 
 
 def _st_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> str:
