@@ -326,7 +326,11 @@ def _create_payment_method(ident: dict, user_agent: str, cc_number: str,
     err = pm_json.get('error', {}) or {}
     msg = err.get('message') or 'unknown error'
     code = err.get('code') or 'none'
-    return None, f'DECLINED: {msg} ({code})'
+    # [pm] marks this as a tokenisation-stage decline (no site session/proxy
+    # involved) vs a [confirm]-stage one, which goes through the WooCommerce
+    # session/proxy -- the two have unrelated causes, so telling them apart
+    # in the result text is cheap and saves a round of guessing.
+    return None, f'DECLINED [pm]: {msg} ({code})'
 
 
 def _confirm_intent(session, payment_method_id: str, ajax_nonce: str) -> str:
@@ -369,14 +373,16 @@ def _confirm_intent(session, payment_method_id: str, ajax_nonce: str) -> str:
                     status = str(si.get('status') or '').lower()
             err = data_payload.get('error') or {}
         elif result.get('success') is False or data_payload not in (None, True):
-            return f'DECLINED: {str(data_payload)[:150]}'
+            return f'DECLINED [confirm]: {str(data_payload)[:150]}'
     if not status and isinstance(result.get('error'), dict):
         err = result['error']
 
+    # [confirm] marks this as a confirm-stage decline -- goes through the
+    # WooCommerce session/proxy, unlike a [pm] (tokenisation-stage) decline.
     if isinstance(err, dict) and err:
         msg = err.get('message') or 'unknown error'
         decline_code = err.get('decline_code') or err.get('code') or 'none'
-        return f'DECLINED: {msg} ({decline_code})'
+        return f'DECLINED [confirm]: {msg} ({decline_code})'
 
     if not status:
         m = re.search(r'"status"\s*:\s*"(\w+)"', r.text)
@@ -385,9 +391,9 @@ def _confirm_intent(session, payment_method_id: str, ajax_nonce: str) -> str:
     if status == 'succeeded':
         return 'APPROVED: card added'
     if status in ('requires_action', 'requires_source_action', 'requires_confirmation'):
-        return f'DECLINED: 3D authentication required ({status})'
+        return f'DECLINED [confirm]: 3D authentication required ({status})'
     if status in ('requires_payment_method', 'requires_source'):
-        return 'DECLINED: card rejected by issuer (requires_payment_method)'
+        return 'DECLINED [confirm]: card rejected by issuer (requires_payment_method)'
     if status == 'processing':
         return 'Error: setup intent still processing'
     snippet = re.sub(r'\s+', ' ', r.text)[:150]

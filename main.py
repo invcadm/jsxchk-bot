@@ -4436,10 +4436,11 @@ def _st_hit(label: str) -> bool:
 
 
 def _st_clean_response(raw: str) -> str:
-    """Strip the leading 'CC|MM|YY|CVC - ' prefix and redundant verdict prefix."""
+    """Strip the leading 'CC|MM|YY|CVC - ' prefix and redundant verdict prefix
+    (DECLINED/APPROVED, with an optional '[pm]'/'[confirm]' stage tag)."""
     if " - " in raw:
         raw = raw.split(" - ", 1)[1]
-    return re.sub(r"^(DECLINED|APPROVED):\s*", "", raw, flags=re.IGNORECASE)
+    return re.sub(r"^(DECLINED|APPROVED)(\s*\[\w+\])?:\s*", "", raw, flags=re.IGNORECASE)
 
 
 def _st_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> str:
