@@ -1200,7 +1200,10 @@ def _tools_menu_text() -> str:
         f'<b>{_sb("Sk Charge")}</b> {E_DIAMOND}\n\n'
         f'<code>/addsk</code> - <b>{_sb("Save sk + amount")}</b>\n'
         f'<code>/sk</code> - <b>{_sb("Single chk")}</b>\n'
-        f'<code>/sktxt</code> - <b>{_sb("Mass chk")}</b>'
+        f'<code>/sktxt</code> - <b>{_sb("Mass chk")}</b>\n\n'
+        f'<b>{_sb("Stripe Auth")}</b> {E_DIAMOND}\n\n'
+        f'<code>/st</code> - <b>{_sb("Single chk")}</b>\n'
+        f'<code>/mst</code> - <b>{_sb("Mass chk")}</b>'
     )
 
 def _tools_cmds_text() -> str:
