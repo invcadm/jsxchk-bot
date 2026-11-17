@@ -3290,9 +3290,8 @@ async def msh_handler(message: types.Message):
         source_file = (message.reply_to_message.document.file_name or "").strip()
     else:
         await message.reply(
-            f"{_msh_head(E_WARN)}\n\n"
-            f"{ui_cmd('/msh CC|MM|YY|CVV', 'cards in one message')}\n"
-            f"{ui_note('or reply to a .txt file of cards')}",
+            f"<b>𝗠𝗮𝘀𝘀 𝗦𝗵𝗼𝗽𝗶𝗳𝘆 {E_GATES_D}\n{SEP}\n"
+            f"𝗨𝘀𝗮𝗴𝗲 • <code> /msh CC|MM|YY|CVV Or File </code></b>",
             parse_mode="HTML",
         )
         return
@@ -4534,8 +4533,8 @@ async def st_handler(message: types.Message):
     card = _parse_card(raw) if raw else None
     if not card:
         await message.reply(
-            f"{ui_head('𝗦𝘁𝗿𝗶𝗽𝗲 𝗔𝘂𝘁𝗵', E_WARN)}\n\n"
-            f"{ui_cmd('/st CC|MM|YY|CVV', 'check one card')}",
+            f"<b>𝗦𝘁𝗿𝗶𝗽𝗲 𝗔𝘂𝘁𝗵 {E_GATES_D}\n{SEP}\n"
+            f"𝗨𝘀𝗮𝗴𝗲 • <code> /st CC|MM|YY|CVV </code></b>",
             parse_mode="HTML",
         )
         return
@@ -4627,9 +4626,8 @@ async def mst_handler(message: types.Message):
         source_text = await _read_reply_document_text(message)
     else:
         await message.reply(
-            f"{ui_head('𝗠𝗮𝘀𝘀 𝗦𝘁𝗿𝗶𝗽𝗲 𝗔𝘂𝘁𝗵', E_WARN)}\n\n"
-            f"{ui_cmd('/mst CC|MM|YY|CVV', 'cards in one message')}\n"
-            f"{ui_note('or reply to a .txt file of cards')}",
+            f"<b>𝗠𝗮𝘀𝘀 𝗦𝘁𝗿𝗶𝗽𝗲 𝗔𝘂𝘁𝗵 {E_GATES_D}\n{SEP}\n"
+            f"𝗨𝘀𝗮𝗴𝗲 • <code> /mst CC|MM|YY|CVV Or File </code></b>",
             parse_mode="HTML",
         )
         return
