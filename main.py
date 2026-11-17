@@ -200,7 +200,7 @@ _GATE_MAX_OVERRIDES: dict[str, int] = {
     # tighten per gate if it needs stricter concurrency than default
     # example: "paypal": 3,
     "bin": 40,
-    # shortcut: thelovegrass.com is one small WooCommerce site -- too much
+    # shortcut: masjidjafaratl.com is one small WooCommerce site -- too much
     # concurrency gets the IP/account pattern rate-limited or blocked.
     "st": 3,
     "mst": 3,
@@ -4414,8 +4414,8 @@ async def sktxt_handler(message: types.Message):
 
 
 # --- Stripe Auth (/st, /mst) ----------------------------------------------
-# WooCommerce + Stripe Setup Intent registration gate (thelovegrass.com, see
-# st_auth.py). Binary verdict: APPROVED (card stored) or DECLINED; a
+# WooCommerce + Stripe Setup Intent registration gate (masjidjafaratl.com,
+# see st_auth.py). Binary verdict: APPROVED (card stored) or DECLINED; a
 # transport/flow problem surfaces as ERROR, matching the sk gate's 3-way
 # convention. Blocking (requests-based), so every call runs through
 # _safe_heavy off the event loop, same as /sh.
