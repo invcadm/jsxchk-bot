@@ -4823,7 +4823,27 @@ def _bt_hit(label: str) -> bool:
 
 
 def _bt_clean_response(result: dict) -> str:
-    return str((result or {}).get("response") or "UNKNOWN")[:200]
+    """Flatten a braintree5 result into the one-line response shown.
+
+    The raw processor text is noisy, e.g.:
+        PROCESSOR_DECLINED : 2001 : Insufficient Funds (Additional_Info: 51 :
+        DECLINED) AVS StreetAddress: NOT_VERIFIED; AVS PostalCode: NOT_VERIFIED;
+    Trim it to just the human-readable reason + processor code, dropping the
+    AVS/Additional_Info noise nobody needs to read every time.
+    """
+    text = str((result or {}).get("response") or "UNKNOWN")
+    m = re.match(r"^\w+\s*:\s*(\d+)\s*:\s*(.+)", text)
+    if m:
+        code, reason = m.group(1), m.group(2)
+        reason = re.split(r"\s*\(|\s+AVS\b|;", reason, maxsplit=1)[0].strip()
+        if reason:
+            return f"{reason} ({code})"[:200]
+    # braintree5.py's own _format_decline_error keeps the "Gateway Rejection
+    # Reason:" prefix; the bot already shows Status separately, so trim it.
+    m = re.search(r"Gateway Rejection Reason:\s*(.+?)\s*$", text, flags=re.S)
+    if m:
+        return m.group(1).strip()[:200]
+    return text[:200]
 
 
 def _bt_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> dict:
