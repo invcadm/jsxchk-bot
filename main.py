@@ -1210,7 +1210,10 @@ def _tools_menu_text() -> str:
         f'<code>/sktxt</code> - <b>{_sb("Mass chk")}</b>\n\n'
         f'<b>{_sb("Stripe Auth")}</b> {E_DIAMOND}\n\n'
         f'<code>/st</code> - <b>{_sb("Single chk")}</b>\n'
-        f'<code>/mst</code> - <b>{_sb("Mass chk")}</b>'
+        f'<code>/mst</code> - <b>{_sb("Mass chk")}</b>\n\n'
+        f'<b>{_sb("Braintree $5")}</b> {E_DIAMOND}\n\n'
+        f'<code>/b3</code> - <b>{_sb("Single chk")}</b>\n'
+        f'<code>/mb3</code> - <b>{_sb("Mass chk")}</b>'
     )
 
 def _tools_cmds_text() -> str:
