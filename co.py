@@ -47,6 +47,8 @@ Step names are stable and grep-friendly (`walk.hop`, `acs_validate.answer`,
 `finish.forged`, `pi.final`); long blobs are elided at 160 chars.
 """
 
+from __future__ import annotations
+
 import base64
 import concurrent.futures as cf
 import hashlib
