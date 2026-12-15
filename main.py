@@ -465,7 +465,7 @@ def _get_proxy_session() -> aiohttp.ClientSession:
     if _proxy_session is None or _proxy_session.closed:
         _proxy_session = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(limit=256, limit_per_host=0, ttl_dns_cache=300),
-            timeout=aiohttp.ClientTimeout(total=8, connect=6),
+            timeout=aiohttp.ClientTimeout(total=15, connect=10),
             trust_env=False,
         )
     return _proxy_session
@@ -485,20 +485,37 @@ async def validate_proxy(proxy_str: str) -> dict:
     result["status"] = "Alive"
     try:
         start = time.perf_counter()
-        # Plain HTTP target: avoids an HTTPS CONNECT tunnel many HTTP proxies reject.
+        # HTTPS through the proxy = real CONNECT + TLS handshake, same path the
+        # engine uses. Cloudflare trace returns the proxy's exit IP as text and
+        # works over TLS 1.2/1.3, unlike plain-IP echo services that some
+        # providers block or MITM.
         async with _get_proxy_session().get(
-            "http://api.ipify.org?format=json",
+            "https://www.cloudflare.com/cdn-cgi/trace",
             proxy=proxy_url,
-            timeout=aiohttp.ClientTimeout(total=8, connect=6),
+            timeout=aiohttp.ClientTimeout(total=15, connect=10),
         ) as r:
             elapsed = round((time.perf_counter() - start) * 1000, 2)
             if r.status == 200:
-                d = await r.json(content_type=None)
-                result.update({"response_time": f"{elapsed}ms", "ip": d.get("ip", "")})
+                body = await r.text()
+                info = {}
+                for line in body.splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        info[k.strip()] = v.strip()
+                if info.get("ip"):
+                    result.update({
+                        "response_time": f"{elapsed}ms",
+                        "ip": info["ip"],
+                        "tls": info.get("tls", ""),
+                    })
+                else:
+                    result["error"] = "Cloudflare TLS OK, no IP in trace"
+            else:
+                result["error"] = f"Cloudflare TLS HTTP {r.status}"
     except asyncio.TimeoutError:
-        result["error"] = "Not reachable from bot (probe only)"
+        result["error"] = "Cloudflare TLS probe timed out from bot"
     except Exception as e:
-        result["error"] = str(e)[:50]
+        result["error"] = f"Cloudflare TLS: {str(e)[:60]}"
     return result
 
 # ── BIN lookup helpers (/bin, /fbin) ──────────────────────────────────────────
@@ -7766,11 +7783,17 @@ async def _add_proxies_bulk(message: types.Message, raw_text: str):
             await asyncio.to_thread(add_user_proxy, uid, proxy_str)
             ip_display = result.get("ip") or "N/A"
             ping = result.get("response_time") or "N/A"
+            tls_display = result.get("tls") or ""
+            tls_line = (
+                f'\n<b>𝗧𝗟𝗦</b>{TAB}<code>{html.escape(str(tls_display))}</code>'
+                if tls_display else ""
+            )
             await checking.edit_text(
                 f'{ui_head("𝗣𝗥𝗢𝗫𝗬 𝗔𝗗𝗗𝗘𝗗", E_OK)}\n\n'
                 f'<b>𝗣𝗿𝗼𝘅𝘆</b>{TAB}<code>{html.escape(proxy_str)}</code>\n'
                 f'<b>𝗜𝗣</b>{TAB}<code>{html.escape(str(ip_display))}</code>\n'
-                f'<b>𝗣𝗶𝗻𝗴</b>{TAB}<code>{html.escape(str(ping))}</code>',
+                f'<b>𝗣𝗶𝗻𝗴</b>{TAB}<code>{html.escape(str(ping))}</code>'
+                f'{tls_line}',
                 parse_mode="HTML",
             )
         else:
