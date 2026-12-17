@@ -1589,9 +1589,17 @@ _FREE_MODE_MAX_WORKERS = 40
 # Operators may lower/raise it deliberately via env.
 _MSH_MAX_WORKERS = max(1, int(os.getenv("MSH_MAX_WORKERS", str(_ENGINE_MAX_CONCURRENCY))))
 
-def _get_mass_workers(pdata: dict | None) -> int:
-    """Concurrency for /msh: plan `workers` only; free mode = 40."""
+def _get_mass_workers(pdata: dict | None, is_staff: bool = False) -> int:
+    """Concurrency for /msh: plan `workers` only; free mode = 40.
+
+    Staff (owner/admin) bypass the plan requirement everywhere else, but with
+    no premium record `pdata` is None here too — falling back to the same 3
+    as an unpaid user made every owner /msh run crawl at 3 concurrent checks
+    regardless of host size. Staff get the free-mode floor instead.
+    """
     if _free_mode():
+        return _FREE_MODE_MAX_WORKERS
+    if pdata is None and is_staff:
         return _FREE_MODE_MAX_WORKERS
     raw = pdata.get("workers", _MSH_CONCURRENCY) if pdata else _MSH_CONCURRENCY
     try:
@@ -3307,6 +3315,7 @@ async def msh_handler(message: types.Message):
         pdata = await asyncio.to_thread(get_premium, uid)
     except Exception:
         pdata = None
+    is_staff = await _is_staff(uid)
     if not await _user_has_valid_proxy(uid):
         await message.reply(
             f"{_msh_head(E_WARN)}\n\n"
@@ -3343,7 +3352,7 @@ async def msh_handler(message: types.Message):
         last_cc = "—"
         last_resp = "—"
         last_icon = E_LOADING
-        configured_workers = await asyncio.to_thread(_get_mass_workers, pdata)
+        configured_workers = await asyncio.to_thread(_get_mass_workers, pdata, is_staff)
         # Concurrency is fixed to the plan's `workers` (or 40 in /free mode),
         # bounded by total cards and the engine cap. No adaptive growth.
         start_workers = min(total, max(1, configured_workers), _MSH_MAX_WORKERS)
