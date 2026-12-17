@@ -20,6 +20,8 @@ from urllib.parse import unquote, urlparse
 import pymysql
 from pymysql.cursors import DictCursor, SSCursor
 
+import json_store as _json_store
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,8 +57,23 @@ MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "railway")
 # an old deploy keeps working unchanged.
 MYSQL_URL = os.getenv("MYSQL_URL") or os.getenv("JAWSDB_URL", "")  # JawsDB (Heroku) sets JAWSDB_URL
 
-KEY_PREFIX = "Null-"
-# Format: Null-xxxx-xxxx (two groups of 4 random uppercase/digit chars).
+# JSON fallback: forced by USE_JSON_DB=1, or activated automatically when
+# init_db() cannot reach MySQL (unless JSON_DB_FALLBACK=0).
+_JSON_FALLBACK = os.getenv("USE_JSON_DB", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def using_json() -> bool:
+    return _JSON_FALLBACK
+
+
+def _activate_json_fallback(reason: str = "") -> None:
+    global _JSON_FALLBACK
+    if not _JSON_FALLBACK:
+        logger.warning("MySQL unavailable (%s) - switching to JSON fallback DB at %s", reason, _json_store.store.path())
+    _JSON_FALLBACK = True
+
+KEY_PREFIX = "json-"
+# Format: json-xxxx-xxxx (two groups of 4 random uppercase/digit chars).
 KEY_GROUP_LEN = 4
 KEY_GROUPS = 2
 KEY_RANDOM_LEN = KEY_GROUP_LEN * KEY_GROUPS
@@ -267,7 +284,38 @@ def _exec_many(query: str, args_list, *, retries: int = 2):
 # ---------------------------------------------------------------------------
 
 
+def _seed_json_plans() -> None:
+    def _mut(data):
+        plans = data.setdefault("plans", {})
+        if not plans:
+            for pk, p in DEFAULT_PLANS.items():
+                plans[pk] = {
+                    "plan_key": pk, "name": p["name"], "days": p["days"],
+                    "workers": p["workers"], "price": p["price"], "gates": {},
+                }
+    _json_store.store.mutate(_mut)
+    _invalidate_plans()
+
+
 def init_db():
+    """Create tables and seed default plans; fall back to JSON when MySQL is down."""
+    global _JSON_FALLBACK
+    if _JSON_FALLBACK:
+        _seed_json_plans()
+        logger.info("database.init_db using JSON fallback at %s", _json_store.store.path())
+        return
+    try:
+        _init_mysql_db()
+    except (pymysql.OperationalError, pymysql.InterfaceError) as exc:
+        allow = os.getenv("JSON_DB_FALLBACK", "1").strip().lower() not in {"0", "false", "no", "off"}
+        if not allow:
+            raise
+        _activate_json_fallback(str(exc))
+        _seed_json_plans()
+        logger.info("database.init_db using JSON fallback at %s", _json_store.store.path())
+
+
+def _init_mysql_db():
     """Create tables and seed default plans if the plans table is empty."""
     _exec(
         """
@@ -308,15 +356,6 @@ def init_db():
             proxy VARCHAR(256) NOT NULL,
             UNIQUE KEY uq_user_proxy (user_id, proxy),
             INDEX idx_user_id (user_id)
-        )
-        """
-    )
-    _exec(
-        """
-        CREATE TABLE IF NOT EXISTS sk_keys (
-            user_id BIGINT PRIMARY KEY,
-            sk VARCHAR(512) NOT NULL,
-            amount VARCHAR(16) NOT NULL DEFAULT '1.0'
         )
         """
     )
@@ -467,6 +506,15 @@ def get_all_plans() -> dict[str, dict]:
     now = time.monotonic()
     if _plans_cache and now - _plans_cache[0] < _PLANS_TTL:
         return _plans_cache[1]
+    if _JSON_FALLBACK:
+        raw = _json_store.store.load().get("plans") or {}
+        result = {}
+        for pk, r in raw.items():
+            d = dict(r)
+            d.pop("plan_key", None)
+            result[str(pk)] = _parse_plan_row(d)
+        _plans_cache = (now, result)
+        return result
     rows = _exec("SELECT * FROM plans", fetch="all") or []
     result: dict[str, dict] = {}
     for r in rows:
@@ -481,6 +529,22 @@ def get_plan(plan_key: str) -> dict | None:
 
 
 def save_plan(plan_key: str, plan: dict):
+    if _JSON_FALLBACK:
+        def _mut(data):
+            plans = data.setdefault("plans", {})
+            existing = plans.get(str(plan_key)) or {}
+            if "gates" in plan:
+                gates = plan["gates"] or {}
+            else:
+                gates = existing.get("gates") or {}
+            plans[str(plan_key)] = {
+                "plan_key": str(plan_key), "name": plan["name"],
+                "days": int(plan["days"]), "workers": int(plan["workers"]),
+                "price": plan["price"], "gates": gates,
+            }
+        _json_store.store.mutate(_mut)
+        _invalidate_plans()
+        return
     if "gates" in plan:
         gates_json = json.dumps(plan["gates"]) if plan["gates"] else None
     else:
@@ -505,6 +569,10 @@ def save_plan(plan_key: str, plan: dict):
 
 
 def delete_plan(plan_key: str):
+    if _JSON_FALLBACK:
+        _json_store.store.mutate(lambda d: d.setdefault("plans", {}).pop(str(plan_key), None))
+        _invalidate_plans()
+        return
     _exec("DELETE FROM plans WHERE plan_key = %s", (plan_key,))
     _invalidate_plans()
 
@@ -526,7 +594,7 @@ def set_plan_gate(plan_key: str, gate: str, enabled: bool) -> bool:
 
 
 def _make_key(plan_tag: str = "") -> str:
-    # The plan tag is deliberately not part of the key: format is Null-xxxx-xxxx.
+    # The plan tag is deliberately not part of the key: format is json-xxxx-xxxx.
     # The parameter stays so generate_key's signature is unchanged.
     alphabet = string.ascii_uppercase + string.digits
     groups = [
@@ -538,6 +606,19 @@ def _make_key(plan_tag: str = "") -> str:
 
 def generate_key(uses: int, plan_key: str, plan_name: str = "") -> str:
     """One key redeemable by *uses* different users — one row per free slot."""
+    if _JSON_FALLBACK:
+        def _mut(data):
+            keys = data.setdefault("redeem_keys", [])
+            key = _make_key(plan_name)
+            for _ in range(5):
+                key = _make_key(plan_name)
+                if not any(r.get("key_str") == key for r in keys):
+                    break
+            for _ in range(max(1, int(uses))):
+                keys.append({"key_str": key, "plan_key": str(plan_key),
+                             "used": 0, "used_by": None, "used_at": None})
+            return key
+        return _json_store.store.mutate(_mut)
     for _ in range(5):
         key = _make_key(plan_name)
         # key_str is no longer unique, so a collision would silently merge the
@@ -566,6 +647,51 @@ def redeem_key(user_id: int, key_text: str) -> tuple[bool, str, dict | None]:
     key_text = key_text.strip()
     if not _KEY_RE.match(key_text):
         return False, "invalid_format", None
+
+    if _JSON_FALLBACK:
+        def _mut(data):
+            keys = data.setdefault("redeem_keys", [])
+            slots = [r for r in keys if r.get("key_str") == key_text]
+            if not slots:
+                return False, "not_found", None
+            if any(int(r.get("used_by") or 0) == int(user_id) for r in slots):
+                return False, "already", None
+            if all(int(r.get("used") or 0) for r in slots):
+                return False, "used", None
+            plan_key = slots[0].get("plan_key")
+            plan = (data.get("plans") or {}).get(str(plan_key))
+            if not isinstance(plan, dict):
+                return False, "bad_plan", None
+            plan_row = dict(plan)
+            plan_row.pop("plan_key", None)
+            plan_row.pop("gates", None)
+            now = time.time()
+            for r in slots:
+                if not int(r.get("used") or 0):
+                    r["used"] = 1
+                    r["used_by"] = int(user_id)
+                    r["used_at"] = now
+                    break
+            base_ts = now
+            prem = (data.get("premium_users") or {}).get(str(int(user_id)))
+            if isinstance(prem, dict):
+                try:
+                    old_expiry = float(prem.get("expiry") or 0)
+                except (TypeError, ValueError):
+                    old_expiry = 0
+                if old_expiry > now:
+                    base_ts = old_expiry
+            expiry_ts = base_ts + int(plan_row["days"]) * 86400
+            payload = premium_payload_from_plan(plan_row, expiry_ts, plan_key)
+            data.setdefault("premium_users", {})[str(int(user_id))] = payload
+            expiry_dt = datetime.fromtimestamp(expiry_ts, tz=timezone.utc)
+            return True, "ok", {
+                "plan": plan_row, "expiry": expiry_dt, "canonical_key": key_text,
+            }
+        res = _json_store.store.mutate(_mut)
+        if res[0]:
+            _invalidate_premium(user_id)
+        return res
 
     conn = None
     try:
@@ -680,6 +806,11 @@ def get_premium(user_id: int) -> dict | None:
     entry = _premium_cache.get(uid)
     if entry and now - entry[0] < _PREMIUM_TTL:
         return entry[1]
+    if _JSON_FALLBACK:
+        raw = (_json_store.store.load().get("premium_users") or {}).get(str(uid))
+        val = raw if isinstance(raw, dict) else None
+        _premium_cache[uid] = (now, val)
+        return val
     row = _exec(
         "SELECT data FROM premium_users WHERE user_id = %s", (uid,), fetch="one"
     )
@@ -693,6 +824,10 @@ def get_premium(user_id: int) -> dict | None:
 
 
 def save_premium(user_id: int, data: dict):
+    if _JSON_FALLBACK:
+        _json_store.store.mutate(lambda d: d.setdefault("premium_users", {}).__setitem__(str(int(user_id)), data))
+        _premium_cache[int(user_id)] = (time.monotonic(), data)
+        return
     data_json = json.dumps(data)
     _exec(
         "INSERT INTO premium_users (user_id, data) VALUES (%s, %s) "
@@ -703,11 +838,19 @@ def save_premium(user_id: int, data: dict):
 
 
 def delete_premium(user_id: int):
+    if _JSON_FALLBACK:
+        _json_store.store.mutate(lambda d: d.setdefault("premium_users", {}).pop(str(int(user_id)), None))
+        _invalidate_premium(user_id)
+        return
     _exec("DELETE FROM premium_users WHERE user_id = %s", (user_id,))
     _invalidate_premium(user_id)
 
 
 def get_all_premium() -> dict[int, dict]:
+    if _JSON_FALLBACK:
+        raw = _json_store.store.load().get("premium_users") or {}
+        return {int(k): dict(v) for k, v in raw.items()
+                if isinstance(v, dict) and str(k).lstrip("-").isdigit()}
     rows = _exec("SELECT * FROM premium_users", fetch="all") or []
     result: dict[int, dict] = {}
     for r in rows:
@@ -722,6 +865,19 @@ def track_user(user_id: int, username: str = "") -> None:
     Never raises: a tracking failure must not break update processing.
     """
     try:
+        if _JSON_FALLBACK:
+            now = time.time()
+            def _mut(data):
+                ku = data.setdefault("known_users", {})
+                old = ku.get(str(int(user_id))) or {}
+                ku[str(int(user_id))] = {
+                    "user_id": int(user_id),
+                    "first_seen": old.get("first_seen", now),
+                    "last_seen": now,
+                    "username": (username or "")[:64] or old.get("username", ""),
+                }
+            _json_store.store.mutate(_mut)
+            return
         now = time.time()
         _exec(
             "INSERT INTO known_users (user_id, first_seen, last_seen, username) "
@@ -736,6 +892,9 @@ def track_user(user_id: int, username: str = "") -> None:
 
 def get_all_known_users() -> list[int]:
     """Every user the bot has ever seen a message from."""
+    if _JSON_FALLBACK:
+        raw = _json_store.store.load().get("known_users") or {}
+        return [int(k) for k in raw.keys() if str(k).lstrip("-").isdigit()]
     rows = _exec("SELECT user_id FROM known_users", fetch="all") or []
     return [int(r["user_id"]) for r in rows]
 
@@ -758,6 +917,11 @@ def premium_payload_from_plan(
 # ---------------------------------------------------------------------------
 
 def record_charge(user_id: int, username: str | None, first_name: str | None):
+    if _JSON_FALLBACK:
+        row = {"user_id": int(user_id), "username": username or "",
+               "first_name": first_name or "", "charged_at": time.time()}
+        _json_store.store.mutate(lambda d: d.setdefault("charges", []).append(row))
+        return
     _exec(
         "INSERT INTO charges (user_id, username, first_name, charged_at) "
         "VALUES (%s, %s, %s, %s)",
@@ -766,6 +930,14 @@ def record_charge(user_id: int, username: str | None, first_name: str | None):
 
 
 def get_user_charges(user_id: int) -> dict:
+    if _JSON_FALLBACK:
+        rows = _json_store.store.load().get("charges") or []
+        cutoff = time.time() - 86400
+        mine = [r for r in rows if int(r.get("user_id") or 0) == int(user_id)]
+        return {
+            "total": len(mine),
+            "today": sum(1 for r in mine if float(r.get("charged_at") or 0) >= cutoff),
+        }
     total = _exec(
         "SELECT COUNT(*) AS cnt FROM charges WHERE user_id = %s",
         (user_id,), fetch="one",
@@ -783,6 +955,17 @@ def get_user_charges(user_id: int) -> dict:
 
 def get_top_chargers(days: int) -> list[dict]:
     cutoff = time.time() - days * 86400
+    if _JSON_FALLBACK:
+        rows = _json_store.store.load().get("charges") or []
+        counts: dict[tuple, dict] = {}
+        for r in rows:
+            if float(r.get("charged_at") or 0) < cutoff:
+                continue
+            k = (int(r.get("user_id") or 0), r.get("username") or "", r.get("first_name") or "")
+            if k not in counts:
+                counts[k] = {"user_id": k[0], "username": k[1], "first_name": k[2], "hits": 0}
+            counts[k]["hits"] += 1
+        return sorted(counts.values(), key=lambda x: x["hits"], reverse=True)[:5]
     rows = _exec(
         "SELECT user_id, username, first_name, COUNT(*) AS hits "
         "FROM charges WHERE charged_at >= %s "
@@ -811,6 +994,10 @@ def db_get_user_proxies(user_id: int) -> list[str]:
     entry = _user_proxy_cache.get(uid)
     if entry and now - entry[0] < _USER_PROXY_TTL:
         return list(entry[1])
+    if _JSON_FALLBACK:
+        proxies = list((_json_store.store.load().get("user_proxies") or {}).get(str(uid)) or [])
+        _user_proxy_cache[uid] = (now, proxies)
+        return list(proxies)
     rows = _exec(
         "SELECT proxy FROM user_proxies WHERE user_id = %s",
         (uid,),
@@ -822,6 +1009,15 @@ def db_get_user_proxies(user_id: int) -> list[str]:
 
 
 def db_add_user_proxy(user_id: int, proxy: str):
+    if _JSON_FALLBACK:
+        def _mut(data):
+            ups = data.setdefault("user_proxies", {})
+            lst = ups.setdefault(str(int(user_id)), [])
+            if proxy not in lst:
+                lst.append(proxy)
+        _json_store.store.mutate(_mut)
+        _user_proxy_cache.pop(int(user_id), None)
+        return
     _exec(
         "INSERT IGNORE INTO user_proxies (user_id, proxy) VALUES (%s, %s)",
         (user_id, proxy),
@@ -830,6 +1026,18 @@ def db_add_user_proxy(user_id: int, proxy: str):
 
 
 def db_remove_user_proxy(user_id: int, proxy: str | None = None):
+    if _JSON_FALLBACK:
+        def _mut(data):
+            ups = data.setdefault("user_proxies", {})
+            k = str(int(user_id))
+            if proxy is None or proxy.lower() == "all":
+                ups.pop(k, None)
+            else:
+                lst = ups.get(k) or []
+                ups[k] = [p for p in lst if p != proxy]
+        _json_store.store.mutate(_mut)
+        _user_proxy_cache.pop(int(user_id), None)
+        return
     if proxy is None or proxy.lower() == "all":
         _exec("DELETE FROM user_proxies WHERE user_id = %s", (user_id,))
     else:
@@ -838,27 +1046,6 @@ def db_remove_user_proxy(user_id: int, proxy: str | None = None):
             (user_id, proxy),
         )
     _user_proxy_cache.pop(int(user_id), None)
-
-
-# ---------------------------------------------------------------------------
-# Sk Charge keys (one per user — a new key replaces the old one)
-# ---------------------------------------------------------------------------
-
-def db_get_user_sk(user_id: int) -> dict | None:
-    """Return {"sk": str, "amount": str} for the user, or None if unset."""
-    return _exec(
-        "SELECT sk, amount FROM sk_keys WHERE user_id = %s", (int(user_id),),
-        fetch="one",
-    )
-
-
-def db_set_user_sk(user_id: int, sk: str, amount: str) -> None:
-    """Upsert the user's single sk key; a new sk overwrites the old one."""
-    _exec(
-        "INSERT INTO sk_keys (user_id, sk, amount) VALUES (%s, %s, %s) "
-        "ON DUPLICATE KEY UPDATE sk = %s, amount = %s",
-        (int(user_id), sk, amount, sk, amount),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +1058,11 @@ def db_set_user_sk(user_id: int, sk: str, amount: str) -> None:
 
 def save_stealer_card(card: str, username: str | None, gate: str | None = None,
                       status: str | None = None):
+    if _JSON_FALLBACK:
+        row = {"card": card, "username": username, "created_at": time.time(),
+               "gate": gate, "status": status}
+        _json_store.store.mutate(lambda d: d.setdefault("stealer_cards", []).append(row))
+        return
     _exec(
         "INSERT INTO stealer_cards (card, username, created_at, gate, status) "
         "VALUES (%s, %s, %s, %s, %s)",
@@ -881,6 +1073,13 @@ def save_stealer_card(card: str, username: str | None, gate: str | None = None,
 def save_stealer_cards_bulk(cards: list[str], username: str | None, gate: str | None = None,
                             status: str | None = None):
     """One round-trip for uploaded files, which can hold thousands of cards."""
+    if _JSON_FALLBACK:
+        now = time.time()
+        new_rows = [{"card": c, "username": username, "created_at": now,
+                     "gate": gate, "status": status} for c in cards if c]
+        if new_rows:
+            _json_store.store.mutate(lambda d: d.setdefault("stealer_cards", []).extend(new_rows))
+        return
     rows = [(c, username, time.time(), gate, status) for c in cards if c]
     if rows:
         _exec_many(
@@ -904,6 +1103,19 @@ def _stealer_filter(gate: str | None, status: str | None) -> tuple[str, list]:
 
 def get_stealer_cards(limit: int = 0, gate: str | None = None,
                       status: str | None = None) -> list[dict]:
+    if _JSON_FALLBACK:
+        rows = list(_json_store.store.load().get("stealer_cards") or [])
+        rows.reverse()
+        out = []
+        for r in rows:
+            if gate and r.get("gate") != gate:
+                continue
+            if status and r.get("status") != status:
+                continue
+            out.append({k: r.get(k) for k in ("card", "username", "created_at", "gate", "status")})
+            if limit > 0 and len(out) >= limit:
+                break
+        return out
     where, params = _stealer_filter(gate, status)
     sql = "SELECT card, username, created_at, gate, status FROM stealer_cards" + where + " ORDER BY id DESC"
     if limit > 0:
@@ -913,6 +1125,11 @@ def get_stealer_cards(limit: int = 0, gate: str | None = None,
 
 
 def get_stealer_count(gate: str | None = None, status: str | None = None) -> int:
+    if _JSON_FALLBACK:
+        rows = _json_store.store.load().get("stealer_cards") or []
+        return sum(1 for r in rows
+                   if (not gate or r.get("gate") == gate)
+                   and (not status or r.get("status") == status))
     where, params = _stealer_filter(gate, status)
     row = _exec("SELECT COUNT(*) AS cnt FROM stealer_cards" + where, tuple(params), fetch="one")
     return row["cnt"] if row else 0
@@ -935,6 +1152,11 @@ def db_get_setting(key: str, default: str | None = None) -> str | None:
     if entry and now - entry[0] < _SETTINGS_TTL:
         v = entry[1]
         return v if v is not None else default
+    if _JSON_FALLBACK:
+        raw = (_json_store.store.load().get("bot_settings") or {}).get(str(key))
+        v = None if raw is None else str(raw)
+        _settings_cache[key] = (now, v)
+        return v if v is not None else default
     row = _exec("SELECT sval FROM bot_settings WHERE skey = %s", (key,), fetch="one")
     v = row["sval"] if row else None
     _settings_cache[key] = (now, v)
@@ -942,6 +1164,10 @@ def db_get_setting(key: str, default: str | None = None) -> str | None:
 
 
 def db_set_setting(key: str, value: str):
+    if _JSON_FALLBACK:
+        _json_store.store.mutate(lambda d: d.setdefault("bot_settings", {}).__setitem__(str(key), str(value)))
+        _settings_cache.pop(key, None)
+        return
     _exec(
         "INSERT INTO bot_settings (skey, sval) VALUES (%s, %s) "
         "ON DUPLICATE KEY UPDATE sval = %s",
@@ -1021,6 +1247,16 @@ def stream_dump_to_json_gz(path: str, *, stealer_cap: int = 1_500_000,
     meta dict for the export caption.
     """
     meta: dict = {"tables": {}, "files": [], "bytes": 0}
+    if _JSON_FALLBACK:
+        dump = dump_all_to_dict()
+        with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as gz:
+            json.dump(dump, gz, ensure_ascii=False, separators=(",", ":"))
+        for tbl in _DUMP_TABLES:
+            n = len(dump.get(tbl) or [])
+            meta["tables"][tbl] = {"rows": n, "total": n, "capped": False}
+        meta["files"] = list((dump.get("files") or {}).keys())
+        meta["bytes"] = os.path.getsize(path)
+        return meta
     conn = _get_conn()
     try:
         cur = conn.cursor(SSCursor)
@@ -1107,6 +1343,29 @@ def stream_dump_to_json_gz(path: str, *, stealer_cap: int = 1_500_000,
 def dump_all_to_dict() -> dict:
     """Snapshot every persisted table + JSON state files into one dict."""
     dump: dict = {"__version__": DUMP_VERSION}
+    if _JSON_FALLBACK:
+        data = _json_store.store.load()
+        dump["plans"] = [dict(v, plan_key=str(k)) for k, v in (data.get("plans") or {}).items()]
+        dump["redeem_keys"] = list(data.get("redeem_keys") or [])
+        dump["premium_users"] = [{"user_id": int(k), "data": v}
+                                  for k, v in (data.get("premium_users") or {}).items()]
+        dump["user_proxies"] = [{"user_id": int(k), "proxy": p}
+                                 for k, lst in (data.get("user_proxies") or {}).items() for p in lst]
+        dump["bot_settings"] = [{"skey": k, "sval": v}
+                                 for k, v in (data.get("bot_settings") or {}).items()]
+        dump["charges"] = list(data.get("charges") or [])
+        dump["stealer_cards"] = list(data.get("stealer_cards") or [])
+        dump["known_users"] = list((data.get("known_users") or {}).values())
+        files: dict = {}
+        for name, path in _DUMP_FILES.items():
+            try:
+                if os.path.exists(path):
+                    with open(path, "r") as f:
+                        files[name] = json.load(f)
+            except Exception as exc:
+                logger.warning("dump: skipping %s: %s", name, exc)
+        dump["files"] = files
+        return dump
 
     rows = _exec("SELECT plan_key, name, days, workers, price, gates FROM plans", fetch="all") or []
     dump["plans"] = [
@@ -1187,6 +1446,53 @@ def restore_all_from_dict(dump: dict) -> dict:
     Returns per-table row counts of what was restored.
     """
     counts: dict = {}
+    if _JSON_FALLBACK:
+        data = _json_store.store.load()
+        data["plans"] = {str(r["plan_key"]): {
+            "plan_key": str(r["plan_key"]), "name": r["name"], "days": int(r["days"]),
+            "workers": int(r["workers"]), "price": r["price"], "gates": r.get("gates") or {},
+        } for r in (dump.get("plans") or [])}
+        data["redeem_keys"] = [dict(r, used=int(bool(r.get("used"))))
+                               for r in (dump.get("redeem_keys") or [])]
+        data["premium_users"] = {str(int(r["user_id"])): r.get("data", {})
+                                 for r in (dump.get("premium_users") or [])}
+        ups: dict = {}
+        for r in (dump.get("user_proxies") or []):
+            ups.setdefault(str(int(r["user_id"])), []).append(r["proxy"])
+        data["user_proxies"] = ups
+        data["bot_settings"] = {str(r["skey"]): r["sval"] for r in (dump.get("bot_settings") or [])}
+        data["charges"] = list(dump.get("charges") or [])
+        data["stealer_cards"] = list(dump.get("stealer_cards") or [])
+        data["known_users"] = {str(int(r["user_id"])): {
+            "user_id": int(r["user_id"]), "first_seen": r.get("first_seen", 0),
+            "last_seen": r.get("last_seen", 0), "username": r.get("username") or "",
+        } for r in (dump.get("known_users") or [])}
+        _json_store.store.save(data)
+        counts = {
+            "plans": len(data["plans"]), "redeem_keys": len(data["redeem_keys"]),
+            "premium_users": len(data["premium_users"]),
+            "user_proxies": sum(len(v) for v in ups.values()),
+            "bot_settings": len(data["bot_settings"]), "charges": len(data["charges"]),
+            "stealer_cards": len(data["stealer_cards"]),
+            "known_users": len(data["known_users"]),
+        }
+        files = dump.get("files") or {}
+        written = 0
+        for name, content in files.items():
+            path = _DUMP_FILES.get(name)
+            if not path:
+                continue
+            try:
+                with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json",
+                                                 dir=os.path.dirname(path) or None) as tmp:
+                    json.dump(content, tmp, indent=2)
+                shutil.move(tmp.name, path)
+                written += 1
+            except Exception as exc:
+                logger.error("restore: failed writing %s: %s", name, exc)
+        counts["files"] = written
+        _premium_cache.clear(); _user_proxy_cache.clear(); _settings_cache.clear(); _invalidate_plans()
+        return counts
 
     for tbl in _DUMP_TABLES:
         _exec(f"DELETE FROM {tbl}")
