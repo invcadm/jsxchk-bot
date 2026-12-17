@@ -3617,7 +3617,7 @@ async def msh_handler(message: types.Message):
                 + "\n" + "\n".join(lines)
             )
             bio = io.BytesIO(body.encode("utf-8", errors="ignore"))
-            bio.name = f"@JsxChkBot_{fname}.txt"
+            bio.name = f"@jsonchkbot_{fname}.txt"
             caption = (
                 f"{ui_head(title, icon)}\n\n"
                 f"<b>{_sb(count_label)}</b> : <code>{len(lines)}</code>"
@@ -4031,7 +4031,7 @@ async def mst_handler(message: types.Message):
             body = (f"Mass Stripe Auth Results\nProcessed: {processed}/{total}\n"
                     f"Count: {len(lines)}\n" + note + "\n" + "\n".join(lines))
             bio = io.BytesIO(body.encode("utf-8", errors="ignore"))
-            bio.name = f"@JsxChkBot_{fname}.txt"
+            bio.name = f"@jsonchkbot_{fname}.txt"
             try:
                 await message.reply_document(
                     types.InputFile(bio),
@@ -8023,7 +8023,7 @@ async def _send_file_result(
     caption_html: str,
     prefix: str = "result",
 ):
-    fname = f"@JsxChkBot_{prefix}.txt"
+    fname = f"@jsonchkbot_{prefix}.txt"
     path = os.path.join(tempfile.gettempdir(), fname)
     try:
         with open(path, "w", encoding="utf-8") as f:
@@ -8147,7 +8147,7 @@ async def split_handler(message: types.Message):
                 ],
                 footer_label="𝗦𝗽𝗹𝗶𝘁 𝗯𝘆",
             )
-            fname = f"@JsxChkBot_part{idx}.txt"
+            fname = f"@jsonchkbot_part{idx}.txt"
             path = os.path.join(tempfile.gettempdir(), fname)
             try:
                 with open(path, "w", encoding="utf-8") as f:
