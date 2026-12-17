@@ -2460,6 +2460,12 @@ def _classify_shopify_payload(body: str, http_status: int | None = None,
 
     if charged:
         status = 0
+    elif "captcha" in low:
+        # The engine couldn't get past a captcha wall — not a bank verdict,
+        # but shown to users as a hard decline so it isn't retried forever.
+        status = 2
+        hard_decline = True
+        response = "CARD_DECLINED"
     elif "insufficient funds" in low or "insufficient_funds" in low:
         # Live-card response: the issuer approved the card, the balance was
         # just short. Report it as APPROVED, whatever the Approved flag says.
