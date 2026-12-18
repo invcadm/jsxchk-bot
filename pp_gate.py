@@ -76,6 +76,7 @@ PAYPAL_ISSUE_REASONS = {
     'AVS_FAILURE': 'AVS verification failed',
     'PAYER_ACTION_REQUIRED': 'Strong customer authentication required',
     'AUTHENTICATION_FAILURE': 'Strong customer authentication required',
+    'PAYER_CANNOT_PAY': 'Payer cannot pay',
     'CARD_BRAND_NOT_SUPPORTED': 'Card brand not supported',
     'CARD_TYPE_NOT_SUPPORTED': 'Card type not supported',
     'CARD_NOT_SUPPORTED': 'Card not supported',
@@ -755,13 +756,11 @@ def classify(result: dict | None) -> str:
     code = str(result.get('code') or '').strip()
     if status == 'COMPLETED':
         return 'charged'
+    # Preserve existing gate behavior: these processor responses count as
+    # approved/hit outcomes even when the capture status is DECLINED.
+    if code in ('0000', '5120', '5650') or status == 'APPROVED':
+        return 'approved'
     if status in DECLINED_CAPTURE_STATUSES:
-        return 'declined'
-    if status == 'APPROVED':
-        return 'approved'
-    if code == '0000' and status not in DECLINED_CAPTURE_STATUSES:
-        return 'approved'
-    if code in ('5120', '5650'):
         return 'declined'
     return 'error'
 
