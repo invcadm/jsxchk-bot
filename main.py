@@ -5248,9 +5248,12 @@ def _sq_hit(label: str) -> bool:
 
 def _sq_clean_response(result: dict | None) -> str:
     if not isinstance(result, dict):
-        return "No response"
+        return "No processor response"
     msg = str(result.get("message") or result.get("response") or "").strip()
     code = str(result.get("code") or "").strip()
+    flag = str(result.get("result") or "").lower()
+    if flag in ("error", "unknown") and not code:
+        return "No processor response"
     if msg and code:
         return f"{msg} | code: {code}"
     if msg:
@@ -5258,7 +5261,7 @@ def _sq_clean_response(result: dict | None) -> str:
     if code:
         return f"code: {code}"
     http = result.get("http")
-    return f"HTTP {http}" if http else "No response"
+    return f"HTTP {http}" if http else "No processor response"
 
 
 def _sq_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> dict:
