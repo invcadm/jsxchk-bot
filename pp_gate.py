@@ -65,6 +65,34 @@ PROCESSOR_RESPONSE_REASONS = {
     '9520': 'Lost or stolen card',
     '9530': 'Card issuer unavailable',
 }
+PAYPAL_ISSUE_REASONS = {
+    'INSTRUMENT_DECLINED': 'Instrument declined',
+    'PAYMENT_SOURCE_DECLINED': 'Payment source declined',
+    'CARD_EXPIRED': 'Expired card',
+    'EXPIRED_CARD': 'Expired card',
+    'CVV_FAILURE': 'CVV verification failed',
+    'INVALID_SECURITY_CODE': 'CVV verification failed',
+    'INSUFFICIENT_FUNDS': 'Insufficient funds',
+    'AVS_FAILURE': 'AVS verification failed',
+    'PAYER_ACTION_REQUIRED': 'Strong customer authentication required',
+    'AUTHENTICATION_FAILURE': 'Strong customer authentication required',
+    'CARD_BRAND_NOT_SUPPORTED': 'Card brand not supported',
+    'CARD_TYPE_NOT_SUPPORTED': 'Card type not supported',
+    'CARD_NOT_SUPPORTED': 'Card not supported',
+    'CARD_NUMBER_INVALID': 'Invalid card number',
+    'INVALID_CARD_NUMBER': 'Invalid card number',
+    'BILLING_ADDRESS_INVALID': 'Billing address invalid',
+    'PAYEE_ACCOUNT_INVALID': 'Payee account invalid',
+}
+TRANSIENT_PAYPAL_ISSUES = {
+    'INTERNAL_SERVER_ERROR',
+    'SERVICE_UNAVAILABLE',
+    'AUTHENTICATION_FAILURE',
+    'PERMISSION_DENIED',
+    'INVALID_REQUEST',
+    'MALFORMED_REQUEST',
+    'RESOURCE_NOT_FOUND',
+}
 
 
 def readable_processor_reason(code):
@@ -274,24 +302,157 @@ def find_payment_captures(payload):
     return captures
 
 
+def _decode_error_value(value):
+    """Decode nested JSON strings/dicts returned by GiveWP or PayPal."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ('{', '['):
+            try:
+                return json.loads(text)
+            except ValueError:
+                return value
+        return value
+    return value
+
+
+def _paypal_error_result(value, http_status=0):
+    """Map a PayPal error payload (or GiveWP error) to a result dict or None."""
+    value = _decode_error_value(value)
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        data = value.get('data')
+        if isinstance(data, dict) and data.get('error') is not None:
+            nested = _paypal_error_result(data.get('error'), http_status)
+            if nested:
+                return nested
+
+        details = value.get('details')
+        if isinstance(details, list):
+            for item in details:
+                if not isinstance(item, dict):
+                    continue
+                issue = str(item.get('issue') or item.get('reason') or '').strip()
+                description = str(item.get('description') or '').strip()
+                processor = item.get('processor_response')
+                code = ''
+                if isinstance(processor, dict):
+                    code = str(processor.get('response_code') or '').strip()
+                issue_upper = issue.upper()
+                if issue_upper or code:
+                    transient = issue_upper in TRANSIENT_PAYPAL_ISSUES
+                    friendly = PAYPAL_ISSUE_REASONS.get(issue_upper, '')
+                    if not friendly and code:
+                        friendly = PROCESSOR_RESPONSE_REASONS.get(code, '')
+                    if issue_upper and friendly:
+                        reason = f'{friendly} ({issue_upper})'
+                    elif issue_upper:
+                        reason = f'{friendly or description or issue_upper} ({issue_upper})' \
+                            if description and description.lower() != issue_upper.lower() \
+                            else (description or issue_upper)
+                    else:
+                        reason = readable_processor_reason(code)
+                    return {
+                        'status': 'ERROR' if transient else 'DECLINED',
+                        'code': code or issue,
+                        'reason': reason,
+                    }
+
+        error = value.get('error')
+        if error is not None and error is not value:
+            nested = _paypal_error_result(error, http_status)
+            if nested:
+                return nested
+        for key in ('message', 'description', 'reason'):
+            text = str(value.get(key) or '').strip()
+            if text:
+                name = str(value.get('name') or '').strip()
+                if http_status >= 500 or name in ('INTERNAL_SERVER_ERROR', 'SERVICE_UNAVAILABLE'):
+                    return {'status': 'ERROR', 'code': name, 'reason': text, 'http_error': True}
+                return {
+                    'status': 'DECLINED' if http_status in (0, 200, 400, 422) else 'ERROR',
+                    'code': name,
+                    'reason': text,
+                    'http_error': True,
+                }
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.lstrip().startswith('<'):
+            return None
+        # GiveWP sometimes wraps a JSON-encoded PayPal error in a string.
+        if text[:1] in ('{', '['):
+            nested = _paypal_error_result(text, http_status)
+            if nested:
+                return nested
+        return {
+            'status': 'ERROR' if http_status in (401, 403, 404, 429) or http_status >= 500 else 'DECLINED',
+            'code': '',
+            'reason': text,
+            'http_error': True,
+        }
+    if isinstance(value, list):
+        for item in value:
+            nested = _paypal_error_result(item, http_status)
+            if nested:
+                return nested
+    return None
+
+
+def _response_error_result(resp, *, http_status=None):
+    """Extract a PayPal decline/error result from an HTTP response body."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        text = (getattr(resp, 'text', '') or '').strip()
+        if text[:1] in ('{', '['):
+            payload = _decode_error_value(text)
+        else:
+            payload = text
+    status_code = resp.status_code if http_status is None else http_status
+    result = _paypal_error_result(payload, status_code)
+    if result is None and getattr(resp, 'text', ''):
+        result = _paypal_error_result((resp.text or '').strip()[:500], status_code)
+    return result
+
+
 def validate_capture_response(resp, expected_order_id=None, expected_amount=DONATION_AMOUNT,
                               expected_currency='USD'):
     """Validate approve_order output and return final status + readable reason."""
     try:
         payload = resp.json()
     except ValueError as exc:
+        if text_reports_declined_capture(getattr(resp, 'text', '') or ''):
+            return {'status': 'DECLINED', 'reason': 'Capture declined', 'code': ''}
+        err = _response_error_result(resp)
+        if err:
+            return err
         raise RuntimeError(
             f'Approve order returned non-JSON body (HTTP {resp.status_code}).'
         ) from exc
 
     if resp.status_code >= 400:
+        err = _response_error_result(resp)
+        if err:
+            return err
         raise RuntimeError(f'Approve order failed with HTTP {resp.status_code}.')
 
     if isinstance(payload, dict) and payload.get('success') is False:
         data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
         error = data.get('error')
         if error is None:
+            data_err = _paypal_error_result(data, 422)
+            if data_err:
+                return data_err
+            err = _paypal_error_result(payload, 422)
+            if err:
+                return err
             raise RuntimeError('Approve order failed (empty processor error).')
+        err = _paypal_error_result(error, 422)
+        if err:
+            return err
         raise RuntimeError(f'Approve order failed: {error}')
 
     if expected_order_id:
@@ -301,13 +462,24 @@ def validate_capture_response(resp, expected_order_id=None, expected_amount=DONA
 
     captures = find_payment_captures(payload)
     if not captures:
+        err = _paypal_error_result(payload, resp.status_code)
+        if err:
+            return err
         raise RuntimeError('Approve order returned no payment capture object.')
 
     _, capture = captures[0]
     status = str(capture.get('status', 'UNKNOWN')).upper()
     processor = capture.get('processor_response')
     code = processor.get('response_code') if isinstance(processor, dict) else None
+    if code is None and isinstance(capture.get('status_details'), dict):
+        code = capture['status_details'].get('response_code')
     reason = readable_processor_reason(code)
+    if code is None:
+        details = capture.get('status_details')
+        if isinstance(details, dict):
+            fallback = str(details.get('reason') or details.get('description') or '').strip()
+            if fallback:
+                reason = fallback
 
     if status == 'COMPLETED':
         amount = capture.get('amount') if isinstance(capture.get('amount'), dict) else {}
@@ -508,12 +680,38 @@ def run_check(card_str: str, proxy: str | None = None) -> dict:
             timeout=REQUEST_TIMEOUT,
         )
         if confirm_response.status_code >= 400:
+            err = _response_error_result(confirm_response)
+            if err:
+                elapsed = round((time.perf_counter() - t0) * 1000)
+                reason = err.get('reason') or 'Confirm payment declined'
+                return {
+                    'status': str(err.get('status') or 'DECLINED').upper(),
+                    'code': str(err.get('code') or ''),
+                    'reason': reason,
+                    'message': reason,
+                    'response': reason,
+                    'http': confirm_response.status_code,
+                    'elapsed': elapsed,
+                }
             raise RuntimeError(
                 f'Confirm payment failed with HTTP {confirm_response.status_code}.'
             )
         confirm_payload = parse_json_response('Confirm payment', confirm_response)
         if not isinstance(confirm_payload, dict) or confirm_payload.get('status') != 'APPROVED':
             status_val = confirm_payload.get('status') if isinstance(confirm_payload, dict) else None
+            err = _paypal_error_result(confirm_payload, 422)
+            if err:
+                elapsed = round((time.perf_counter() - t0) * 1000)
+                reason = err.get('reason') or 'Confirm payment declined'
+                return {
+                    'status': str(err.get('status') or 'DECLINED').upper(),
+                    'code': str(err.get('code') or ''),
+                    'reason': reason,
+                    'message': reason,
+                    'response': reason,
+                    'http': confirm_response.status_code,
+                    'elapsed': elapsed,
+                }
             raise RuntimeError(f'PayPal order not approved (status={status_val}).')
 
         approve_headers = chrome_headers(
@@ -557,10 +755,13 @@ def classify(result: dict | None) -> str:
     code = str(result.get('code') or '').strip()
     if status == 'COMPLETED':
         return 'charged'
-    # Issuer-approved / live-card outcomes and explicit approval code.
-    if code in ('0000', '5120', '5650') or status == 'APPROVED':
-        return 'approved'
     if status in DECLINED_CAPTURE_STATUSES:
+        return 'declined'
+    if status == 'APPROVED':
+        return 'approved'
+    if code == '0000' and status not in DECLINED_CAPTURE_STATUSES:
+        return 'approved'
+    if code in ('5120', '5650'):
         return 'declined'
     return 'error'
 

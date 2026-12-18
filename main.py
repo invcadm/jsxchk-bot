@@ -5492,7 +5492,7 @@ def _pp_clean_response(result: dict | None) -> str:
         return reason or "Declined"
     msg = reason or str(result.get("response") or "").strip()
     low = msg.lower()
-    if msg and low not in ("unknown", "error") and "could not be charged" not in low:
+    if msg and low not in ("unknown", "error", "unknown processor response"):
         return msg
     return "No processor response"
 
