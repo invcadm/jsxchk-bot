@@ -5265,9 +5265,14 @@ def _sq_clean_response(result: dict | None) -> str:
 
 
 def _sq_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> dict:
-    """Blocking: check one card through Square, rotating proxies on retries."""
+    """Blocking: check one card through Square, rotating proxies on retries.
+
+    Site-error responses (gc-flash error with no processor code) are retried
+    up to max_retries times (3 retries = 4 attempts total) before reporting
+    'No processor response'.
+    """
     last: dict = {}
-    for attempt in range(max_retries):
+    for attempt in range(max_retries + 1):
         proxy = proxy_urls[attempt % len(proxy_urls)] if proxy_urls else None
         try:
             res = sq_gate.run_check(card, proxy)
@@ -5278,7 +5283,7 @@ def _sq_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> dic
         last = res
         if _sq_label(res) != "ERROR":
             return res
-        if not sq_gate.should_retry(res) or attempt >= max_retries - 1:
+        if not sq_gate.should_retry(res) or attempt >= max_retries:
             break
         time.sleep(0.5)
     return last
