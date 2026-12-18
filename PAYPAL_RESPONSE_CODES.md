@@ -53,7 +53,7 @@ Returned for non-PayPal card processor outcomes. Format in gate output is `Reaso
 | `1352` | Restricted or inactive account | Account is restricted or inactive. |
 | `1360` | Bad processing code | Processing code is invalid. |
 | `1370` | Invalid MCC | Merchant category code is invalid. |
-| `1380` | Invalid expiration / expired card | Expiration date is invalid or card is expired. |
+| `1380` | Invalid expiration | Expiration date is invalid. |
 | `1382` | Invalid card verification value | Card verification value is invalid. |
 | `1384` | Invalid life cycle of transaction | Transaction life cycle is invalid. |
 | `1390` | Invalid order | Order is invalid. |
@@ -65,7 +65,7 @@ Returned for non-PayPal card processor outcomes. Format in gate output is `Reaso
 | --- | --- | --- |
 | `5100` | Generic decline | Generic processor decline. |
 | `5110` | CVV verification failed | CVV2 verification failed. |
-| `5120` | Insufficient funds | Card or account has insufficient funds. |
+| `5120` | Insufficient funds or available credit | Card or account has insufficient funds or available credit. |
 | `5130` | Invalid PIN | PIN is invalid. |
 | `5135` | Declined - PIN tries exceeded | PIN attempt limit exceeded. |
 | `5140` | Card closed | Card account is closed. |
@@ -371,9 +371,14 @@ PayPal `422 UNPROCESSABLE_ENTITY` responses return a `details[]` array with an `
 | `COMPLIANCE_VIOLATION` | PayPal compliance block. | Decline. |
 | `PAYEE_ACCOUNT_INVALID` | Payee account invalid. | Error. |
 | `PAYEE_ACCOUNT_RESTRICTED` | Payee account restricted. | Error. |
-| `PAYEE_NOT_ENABLED_FOR_CARD_PROCESSING` | Payee not enabled to receive card payments. | Error. |
+| `PAYER_ACCOUNT_RESTRICTED` | Payer account restricted. | Decline. |
+| `PAYEE_NOT_ENABLED_FOR_CARD_PROCESSING` / `NOT_ENABLED_FOR_CARD_PROCESSING` | Payee not enabled to receive card payments. | Error. |
 | `NOT_ENABLED_FOR_PAYMENT_SOURCE` | Payment source not enabled for merchant/app. | Error. |
-| `CURRENCY_NOT_SUPPORTED` | Currency not supported. | Error. |
+| `CARD_COUNTRY_NOT_SUPPORTED` | Card issuing country not supported. | Decline. |
+| `CURRENCY_NOT_SUPPORTED` / `CURRENCY_NOT_SUPPORTED_FOR_COUNTRY` / `CURRENCY_NOT_SUPPORTED_FOR_CARD_TYPE` | Currency not supported. | Error. |
+| `PAYEE_COUNTRY_NOT_SUPPORTED_FOR_PAYMENT_SOURCE` | Payee country not supported for payment source. | Error. |
+| `ACTION_DOES_NOT_MATCH_INTENT` | Action does not match order intent. | Error. |
+| `UNPROCESSABLE_ENTITY` | Processor rejected request. | Error/decline. |
 | `INSUFFICIENT_FUNDS` | Insufficient funds. | Decline. |
 | `CVV_FAILURE` / `INVALID_SECURITY_CODE` | CVV verification failed. | Decline. |
 | `AVS_FAILURE` | Address verification failed. | Decline. |
