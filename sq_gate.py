@@ -432,6 +432,10 @@ def run_check(card_str: str, proxy: str | None = None) -> dict:
         }
         response = session.post('https://rec-safe.com/donate/', headers=headers, data=data, timeout=45)
         donate_message, processor_code, donate_result = parse_donate_response(response)
+        if donate_result == 'error' and not processor_code:
+            # Site's generic flash has no processor code; keep response shape
+            # consistent for every decline.
+            processor_code = 'GENERIC_DECLINE'
         elapsed = round((time.perf_counter() - t0) * 1000)
         return {
             'status': 'ok',
