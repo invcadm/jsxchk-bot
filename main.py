@@ -9,6 +9,7 @@ import os
 import random
 import sys
 import re
+import signal
 import tempfile
 import time
 import weakref
@@ -928,7 +929,10 @@ _NO_PLAN_MSG = (
 # restart/redeploy — unlike the settings.json-backed bot_enabled toggle.
 # When on, every plan/gate check below passes for everyone.
 def _free_mode() -> bool:
-    return db_get_setting("free_mode") == "1"
+    try:
+        return db_get_setting("free_mode") == "1"
+    except Exception:
+        return False
 
 async def _require_plan(message: types.Message) -> bool:
     if await asyncio.to_thread(_free_mode):
@@ -947,7 +951,10 @@ async def _require_plan(message: types.Message) -> bool:
 # may run the key/plan/user commands; the bot toggle, broadcast, proxies,
 # export/import, plan editor and shop approvals stay owner-only.
 def _get_admins() -> list[int]:
-    raw = db_get_setting("admins")
+    try:
+        raw = db_get_setting("admins")
+    except Exception:
+        return []
     if not raw:
         return []
     try:
@@ -1640,8 +1647,11 @@ def _get_mass_workers(pdata: dict | None, is_staff: bool = False) -> int:
     return max(1, workers)
 
 def _get_mass_limit() -> int:
-    val = db_get_setting("mass_limit")
-    return int(val) if val else _DEFAULT_MASS_LIMIT
+    try:
+        val = db_get_setting("mass_limit")
+        return int(val) if val else _DEFAULT_MASS_LIMIT
+    except Exception:
+        return _DEFAULT_MASS_LIMIT
 _PROMO_RESPONSES = frozenset({
     "order placed", "order completed", "insufficient_funds", "insufficient funds",
     "payment successful", "authorised", "authorized", "charged", "card added",
@@ -2192,7 +2202,10 @@ def extract_cards_from_text(text: str, limit: int) -> tuple[list[str], bool]:
     return out, found > limit
 
 def _get_system_proxies() -> list[str]:
-    raw = db_get_setting("sys_proxies")
+    try:
+        raw = db_get_setting("sys_proxies")
+    except Exception:
+        return []
     if not raw:
         return []
     try:
@@ -2205,7 +2218,11 @@ def _set_system_proxies(proxies: list[str]):
 
 def _proxy_candidates_raw_sync(user_id: int) -> list[str]:
     out: list[str] = []
-    for raw in get_user_proxies(user_id):
+    try:
+        user_proxies = get_user_proxies(user_id)
+    except Exception:
+        user_proxies = []
+    for raw in user_proxies:
         canon = _canonical_proxy(raw)
         if canon:
             out.append(canon)
@@ -9587,6 +9604,12 @@ def _run_polling_with_retries():
         retry_delay = min(retry_delay * 2, max_retry_delay)
 
 if __name__ == "__main__":
+    try:
+        def _sigterm_exit(*_args):
+            os._exit(0)
+        signal.signal(signal.SIGTERM, _sigterm_exit)
+    except Exception:
+        pass
     init_db()
     asyncio.set_event_loop(asyncio.new_event_loop())
     if os.getenv("LB_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
