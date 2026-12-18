@@ -45,17 +45,22 @@ class Session:
         else:
             self._s = requests.Session()
             self.backend = "requests"
-        if proxy:
-            self._s.proxies = {"http": proxy, "https": proxy}
+        self._proxies = {"http": proxy, "https": proxy} if proxy else None
+        if self._proxies:
+            self._s.proxies = self._proxies
 
     @property
     def cookies(self):
         return self._s.cookies
 
     def get(self, *args, **kwargs):
+        if self._proxies:
+            kwargs.setdefault("proxies", self._proxies)
         return self._s.get(*args, **kwargs)
 
     def post(self, *args, **kwargs):
+        if self._proxies:
+            kwargs.setdefault("proxies", self._proxies)
         return self._s.post(*args, **kwargs)
 
 
