@@ -5233,12 +5233,12 @@ def _sq_clean_response(result: dict | None) -> str:
         return "No response"
     msg = str(result.get("message") or result.get("response") or "").strip()
     code = str(result.get("code") or "").strip()
-    if msg and code and code.lower() not in msg.lower():
-        return f"{code} | {msg}"
+    if msg and code:
+        return f"{msg} | code: {code}"
     if msg:
         return msg
     if code:
-        return code
+        return f"code: {code}"
     http = result.get("http")
     return f"HTTP {http}" if http else "No response"
 
