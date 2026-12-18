@@ -93,6 +93,8 @@ TRANSIENT_PAYPAL_ISSUES = {
     'INVALID_REQUEST',
     'MALFORMED_REQUEST',
     'RESOURCE_NOT_FOUND',
+    # PayPal risk/payer check: retry the whole flow on a fresh proxy/session.
+    'PAYER_CANNOT_PAY',
 }
 
 

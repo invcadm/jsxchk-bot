@@ -11,6 +11,7 @@ import sys
 import re
 import signal
 import tempfile
+import threading
 import time
 import weakref
 from collections import Counter, deque
@@ -5497,11 +5498,32 @@ def _pp_clean_response(result: dict | None) -> str:
     return "No processor response"
 
 
-def _pp_check_one(card: str, proxy_urls: list[str], max_retries: int = 3) -> dict:
+class _PPProxyRotator:
+    """Hand out a different saved proxy for every card attempt."""
+
+    def __init__(self, proxy_urls: list[str]):
+        self._urls = list(proxy_urls)
+        self._index = 0
+        self._lock = threading.Lock()
+
+    def next(self) -> str | None:
+        with self._lock:
+            if not self._urls:
+                return None
+            proxy = self._urls[self._index % len(self._urls)]
+            self._index += 1
+            return proxy
+
+
+def _pp_check_one(card: str, proxy_urls: list[str], max_retries: int = 3,
+                  proxy_rotator: _PPProxyRotator | None = None) -> dict:
     """Blocking: PayPal check with strict proxy rotation and 3 retries on error."""
     last: dict = {}
     for attempt in range(max_retries + 1):
-        proxy = proxy_urls[attempt % len(proxy_urls)] if proxy_urls else None
+        if proxy_rotator is not None:
+            proxy = proxy_rotator.next()
+        else:
+            proxy = proxy_urls[attempt % len(proxy_urls)] if proxy_urls else None
         try:
             res = pp_gate.run_check(card, proxy)
         except Exception as e:
@@ -5625,9 +5647,11 @@ async def pp_handler(message: types.Message):
             parse_mode="HTML",
         )
         bin_task = asyncio.create_task(lookup_bin_info(card_data["number"]))
+        proxy_rotator = _PPProxyRotator(proxy_urls)
         try:
             res = await _safe_heavy(
-                "pp", _pp_check_one, card, proxy_urls, timeout=300.0,
+                "pp", _pp_check_one, card, proxy_urls,
+                proxy_rotator=proxy_rotator, timeout=300.0,
             )
             label = _pp_label(res)
             resp = _pp_clean_response(res)
@@ -5737,13 +5761,15 @@ async def mpp_handler(message: types.Message):
         done = 0
         resp = ""
         icon = E_LOADING
+        proxy_rotator = _PPProxyRotator(proxy_urls)
 
         async def _check_one(i: int, card: str) -> dict:
             card_proxies = (proxy_urls[i % len(proxy_urls):]
                             + proxy_urls[:i % len(proxy_urls)])
             try:
                 return await _safe_heavy(
-                    "pp", _pp_check_one, card, card_proxies, timeout=360.0,
+                    "pp", _pp_check_one, card, card_proxies,
+                    proxy_rotator=proxy_rotator, timeout=360.0,
                 )
             except asyncio.TimeoutError:
                 return {"status": "ERROR", "reason": "Timed out", "code": "", "http": 0, "elapsed": 0}
